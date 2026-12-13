@@ -3,6 +3,17 @@ import { supabase } from '../lib/supabaseClient';
 import { Location, Team } from '../types';
 import { get, set } from 'idb-keyval';
 import { trainingManager } from '../lib/trainingEnvironment';
+import { detectConcatenatedBarcode } from '../lib/barcodeUtils';
+
+const sanitizeAndValidateBarcode = (rawBarcode) => {
+    const check = detectConcatenatedBarcode(rawBarcode);
+    if (check.kind === 'concatenated_batch') {
+        throw new Error(
+            `Joined serial numbers detected ("${check.original}" looks like ${check.segments.join(' + ')}). Please enter a single serial number per item.`
+        );
+    }
+    return check.isDoubled ? check.normalized : String(rawBarcode ?? '').trim();
+};
 
 
 const isOfflineError = (err) => {
@@ -306,9 +317,10 @@ export const useStock = (isTrainingMode = false) => {
           await performBulkUpdateAssignment(itemIds, location, team, assignerName);
         } else if (task.action === 'ADD_STOCK') {
           const { item, assignerName, tempId } = task.payload;
+          const cleanBarcode = sanitizeAndValidateBarcode(item.barcode);
           const { data: { session } } = await supabase.auth.getSession();
           const user = session?.user;
-          const newItem = { ...item, location: 'Leading Stores', assigned_to: 'Unassigned', user_id: user?.id };
+          const newItem = { ...item, barcode: cleanBarcode, location: item.location || 'Leading Stores', assigned_to: 'Unassigned', user_id: user?.id };
           const { data: insertedData, error } = await supabase.from('stock_items').insert([newItem]).select().single();
           if (error) throw error;
           
@@ -356,8 +368,13 @@ export const useStock = (isTrainingMode = false) => {
   }, [processSyncQueue, syncQueue.length, isTrainingMode]);
 
     const addStockItem = useCallback(async (item, assignerName) => {
+    const normalizedItem = {
+        ...item,
+        barcode: sanitizeAndValidateBarcode(item.barcode)
+    };
+
     if (isTrainingMode) {
-        return trainingManager.addStockItem(item, assignerName);
+        return trainingManager.addStockItem(normalizedItem, assignerName);
     }
 
     const handleOffline = () => {
@@ -365,12 +382,12 @@ export const useStock = (isTrainingMode = false) => {
         const task = {
             id: Math.random().toString(36).substr(2, 9),
             action: 'ADD_STOCK',
-            payload: { item, assignerName, tempId },
+            payload: { item: normalizedItem, assignerName, tempId },
             timestamp: new Date().toISOString()
         };
         setSyncQueue(prev => [...prev, task]);
 
-        const newItem = { ...item, location: item.location || Location.LEADING_STORES, assigned_to: Team.UNASSIGNED, user_id: 'offline_user' };
+        const newItem = { ...normalizedItem, location: normalizedItem.location || Location.LEADING_STORES, assigned_to: Team.UNASSIGNED, user_id: 'offline_user' };
         setStock(prev => [{ ...newItem, id: tempId }, ...prev]);
     };
 
@@ -384,16 +401,16 @@ export const useStock = (isTrainingMode = false) => {
         const user = session?.user;
         if (!user) throw new Error('User not authenticated');
         
-        const isAssigning = item.assigned_to && item.assigned_to !== Team.UNASSIGNED;
+        const isAssigning = normalizedItem.assigned_to && normalizedItem.assigned_to !== Team.UNASSIGNED;
         const newItem = {
-          name: item.name,
-          barcode: item.barcode,
-          purchase_price: item.purchase_price ?? null,
-          description: item.description || '',
-          location: item.location || Location.LEADING_STORES,
-          assigned_to: item.assigned_to || Team.UNASSIGNED,
-          assigned_at: isAssigning ? (item.assigned_at || new Date().toISOString()) : null,
-          assigned_by: isAssigning ? (item.assigned_by || assignerName) : null,
+          name: normalizedItem.name,
+          barcode: normalizedItem.barcode,
+          purchase_price: normalizedItem.purchase_price ?? null,
+          description: normalizedItem.description || '',
+          location: normalizedItem.location || Location.LEADING_STORES,
+          assigned_to: normalizedItem.assigned_to || Team.UNASSIGNED,
+          assigned_at: isAssigning ? (normalizedItem.assigned_at || new Date().toISOString()) : null,
+          assigned_by: isAssigning ? (normalizedItem.assigned_by || assignerName) : null,
           user_id: user.id
         };
 
@@ -424,14 +441,19 @@ export const useStock = (isTrainingMode = false) => {
   }, [fetchStock, isTrainingMode]);
 
     const bulkAddStockItems = useCallback(async (items, assignerName) => {
+    const normalizedItems = items.map(item => ({
+        ...item,
+        barcode: sanitizeAndValidateBarcode(item.barcode)
+    }));
+
     if (isTrainingMode) {
-        return trainingManager.bulkAddStockItems(items, assignerName);
+        return trainingManager.bulkAddStockItems(normalizedItems, assignerName);
     }
 
     const handleOffline = () => {
         const offlineItems = [];
         const newTasks = [];
-        for (const item of items) {
+        for (const item of normalizedItems) {
             const tempId = Math.random().toString(36).substr(2, 9);
             const isAssigning = item.assigned_to && item.assigned_to !== Team.UNASSIGNED;
             const task = {
@@ -466,7 +488,7 @@ export const useStock = (isTrainingMode = false) => {
         const user = session?.user;
         if (!user) throw new Error('User not authenticated');
 
-        const newItems = items.map(item => {
+        const newItems = normalizedItems.map(item => {
           const isAssigning = item.assigned_to && item.assigned_to !== Team.UNASSIGNED;
           return {
             name: item.name,

@@ -10,6 +10,7 @@ import { Filesystem, Directory } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import { detectConcatenatedBarcode, detectDoubledBarcode, normalizeBarcodeInput } from '../lib/barcodeUtils';
 
 
 const POStatusBadge = ({ status }) => {
@@ -505,9 +506,11 @@ const ReceiveStockModal = ({ isOpen, onClose, po, userProfile, selectedProfile, 
     };
 
     const handleSerialChange = (itemId, serialIndex, value) => {
+         const detected = detectDoubledBarcode(value);
+         const nextValue = detected.isDoubled ? detected.normalized : value;
          setReceivedQuantities(prev => {
             const newSerials = [...prev[itemId].serials];
-            newSerials[serialIndex] = value;
+            newSerials[serialIndex] = nextValue;
             return {
                 ...prev,
                 [itemId]: { ...prev[itemId], serials: newSerials }
@@ -523,7 +526,12 @@ const ReceiveStockModal = ({ isOpen, onClose, po, userProfile, selectedProfile, 
     const onScanSuccess = (scannedValue) => {
         if (scanningTarget.current) {
             const { itemId, serialIndex } = scanningTarget.current;
-            handleSerialChange(itemId, serialIndex, scannedValue);
+            const check = detectConcatenatedBarcode(scannedValue);
+            if (check.kind === 'concatenated_batch') {
+                setError(`Joined serial scan detected (${check.segments.join(' + ')}). Please scan one serial number at a time.`);
+            } else {
+                handleSerialChange(itemId, serialIndex, check.normalized || normalizeBarcodeInput(scannedValue));
+            }
         }
         setIsScanning(false);
         scanningTarget.current = null;
@@ -557,7 +565,13 @@ const ReceiveStockModal = ({ isOpen, onClose, po, userProfile, selectedProfile, 
                     if (received.serials.some(s => !s.trim())) {
                         throw new Error(`Please enter all serial numbers for "${item.item_types.name}".`);
                     }
-                    const cleanSerials = received.serials.map(s => s.trim());
+                    const cleanSerials = received.serials.map(s => {
+                        const check = detectConcatenatedBarcode(s);
+                        if (check.kind === 'concatenated_batch') {
+                            throw new Error(`Joined serial numbers detected for "${item.item_types.name}": "${check.original}" (${check.segments.join(' + ')}). Please enter a single serial per unit.`);
+                        }
+                        return check.normalized || normalizeBarcodeInput(s);
+                    });
                     if (new Set(cleanSerials).size !== cleanSerials.length) {
                         throw new Error(`Duplicate serial numbers found for "${item.item_types.name}".`);
                     }

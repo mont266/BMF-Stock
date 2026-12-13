@@ -74,7 +74,8 @@ const App = () => {
                 { data: liveTeams },
                 { data: liveLocations },
                 { data: liveSuppliers },
-                { data: liveCategories }
+                { data: liveCategories },
+                liveTeamTypesRes
             ] = await Promise.all([
                 fetchAllStock(),
                 supabase.from('stock_movements').select('*').order('created_at', { ascending: false }).limit(200),
@@ -83,7 +84,8 @@ const App = () => {
                 supabase.from('teams').select('*').order('name'),
                 supabase.from('locations').select('*').order('name'),
                 supabase.from('suppliers').select('*').order('name'),
-                supabase.from('item_category').select('*').order('name')
+                supabase.from('item_category').select('*').order('name'),
+                supabase.from('team_types').select('*').order('name').then(r => r, () => ({ data: [] }))
             ]);
 
             liveSnapshot = {
@@ -94,7 +96,8 @@ const App = () => {
                 teams: liveTeams || [],
                 locations: liveLocations || [],
                 suppliers: liveSuppliers || [],
-                categories: liveCategories || []
+                categories: liveCategories || [],
+                teamTypes: liveTeamTypesRes?.data || []
             };
         } catch (e) {
             console.warn("Could not fetch live database snapshot for training mode:", e);
@@ -110,7 +113,8 @@ const App = () => {
             liveSnapshot.teams,
             liveSnapshot.locations,
             liveSnapshot.suppliers,
-            liveSnapshot.categories
+            liveSnapshot.categories,
+            liveSnapshot.teamTypes
         );
         setIsTrainingMode(true);
         setSelectedProfile(profile || { id: 'training_user', name: 'Training User (Admin)', role: 'Admin' });

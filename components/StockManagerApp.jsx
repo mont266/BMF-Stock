@@ -2,7 +2,7 @@ import React, { useState, useCallback, useMemo, useEffect, useRef } from 'react'
 import { createPortal } from 'react-dom';
 import { useStock } from '../hooks/useStock';
 import { View, Location, Team, TeamType, StockCategory, POStatus } from '../types';
-import { LOCATIONS, STOCK_CATEGORIES } from '../constants';
+import { LOCATIONS, STOCK_CATEGORIES, DEFAULT_TEAM_TYPES } from '../constants';
 import { useDarkMode } from '../hooks/useDarkMode';
 import Scanner from './Scanner';
 import Modal from './Modal';
@@ -14,6 +14,7 @@ import ScannerStatusIndicator from './ScannerStatusIndicator';
 import { BrandIcon, ScanIcon, InformationCircleIcon, AddIcon, ListIcon, ChevronDownIcon, LogoutIcon, AdminIcon, BoxIcon, TagIcon, UsersIcon, BuildingStoreIcon, SunIcon, MoonIcon, EditIcon, TrashIcon, CurrencyPoundIcon, ArchiveIcon, PlusCircleIcon, ArrowRightCircleIcon, CheckCircleIcon, XCircleIcon, SettingsIcon, XIcon, ChartBarIcon, PurchasingIcon, SwitchUserIcon, CalculatorIcon, DocumentArrowDownIcon, UploadIcon, RefreshIcon, ClipboardCheckIcon, BellIcon, SearchIcon, BarcodeIcon, AlertTriangleIcon, TransferIcon } from './Icons';
 import { supabase } from '../lib/supabaseClient';
 import { trainingManager } from '../lib/trainingEnvironment';
+import { detectConcatenatedBarcode, detectDoubledBarcode, normalizeBarcodeInput } from '../lib/barcodeUtils';
 import { Capacitor } from '@capacitor/core';
 import { Haptics, ImpactStyle } from '@capacitor/haptics';
 import { App as CapacitorApp } from '@capacitor/app';
@@ -21,6 +22,13 @@ import { Filesystem, Directory } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
+
+const formatTeamTypeGroupLabel = (type) => {
+    if (!type) return 'Teams';
+    if (type === 'Team') return 'Teams';
+    if (type === 'Surveyor') return 'Surveyors';
+    return type;
+};
 
 // --- Helper functions for serial number range expansion ---
 
@@ -60,8 +68,16 @@ const parseSerial = (serial) => {
  * Returns an object { result: string[] } on success, or { error: string } on failure.
  */
 const expandRange = (start, end) => {
-    const startParts = parseSerial(start);
-    const endParts = parseSerial(end);
+    const startCheck = detectConcatenatedBarcode(start);
+    const endCheck = detectConcatenatedBarcode(end);
+    if (startCheck.kind === 'concatenated_batch' || endCheck.kind === 'concatenated_batch') {
+        return { error: "Serial appears to contain joined serial numbers (e.g. two serials scanned together). Please enter a single serial number." };
+    }
+    const cleanStart = startCheck.isDoubled ? startCheck.normalized : String(start ?? '').trim();
+    const cleanEnd = endCheck.isDoubled ? endCheck.normalized : String(end ?? '').trim();
+
+    const startParts = parseSerial(cleanStart);
+    const endParts = parseSerial(cleanEnd);
 
     if (!startParts || !endParts) {
         return { error: "Invalid format. Serials must contain a number part for range expansion." };
@@ -98,7 +114,13 @@ const expandRange = (start, end) => {
 };
 
 const expandRangeByQuantity = (start, quantity) => {
-    const startParts = parseSerial(start);
+    const startCheck = detectConcatenatedBarcode(start);
+    if (startCheck.kind === 'concatenated_batch') {
+        return { error: "Serial appears to contain joined serial numbers (e.g. two serials scanned together). Please enter a single serial number." };
+    }
+    const cleanStart = startCheck.isDoubled ? startCheck.normalized : String(start ?? '').trim();
+
+    const startParts = parseSerial(cleanStart);
     if (!startParts) {
         return { error: "Invalid format. Serial must contain a number part." };
     }
@@ -114,6 +136,104 @@ const expandRangeByQuantity = (start, quantity) => {
     }
     
     return { result: results };
+};
+
+/**
+ * Sorts barcodes/serials naturally and compresses consecutive numeric runs
+ * into compact range objects ({ type: 'range', start, end, count, items })
+ * and standalone entries ({ type: 'single', value }).
+ */
+const compressBarcodesToRanges = (barcodes) => {
+    if (!barcodes || barcodes.length === 0) return [];
+
+    const unique = Array.from(new Set(barcodes.map(b => String(b).trim()).filter(Boolean)));
+    if (unique.length === 0) return [];
+
+    const hasBigInt = typeof BigInt === 'function';
+    const parsedItems = unique.map(raw => {
+        const p = parseSerial(raw);
+        let numVal = null;
+        if (p && /^\d+$/.test(p.numStr)) {
+            try {
+                numVal = hasBigInt ? BigInt(p.numStr) : Number(p.numStr);
+            } catch {
+                numVal = null;
+            }
+        }
+        return {
+            raw,
+            prefix: p ? p.prefix : raw,
+            suffix: p ? p.suffix : '',
+            numStr: p ? p.numStr : '',
+            numVal,
+            numLen: p ? p.numStr.length : 0,
+        };
+    });
+
+    parsedItems.sort((a, b) => {
+        if (a.prefix !== b.prefix) {
+            return a.prefix < b.prefix ? -1 : 1;
+        }
+        if (a.numVal !== null && b.numVal !== null) {
+            if (a.numVal !== b.numVal) {
+                return a.numVal < b.numVal ? -1 : 1;
+            }
+            if (a.numLen !== b.numLen) {
+                return a.numLen - b.numLen;
+            }
+        } else if (a.numVal !== b.numVal) {
+            return a.numVal !== null ? 1 : -1;
+        }
+        if (a.suffix !== b.suffix) {
+            return a.suffix < b.suffix ? -1 : 1;
+        }
+        return a.raw < b.raw ? -1 : a.raw > b.raw ? 1 : 0;
+    });
+
+    const minRangeSize = unique.length > 6 ? 2 : 3;
+    const one = hasBigInt ? BigInt(1) : 1;
+    const result = [];
+    let currentRun = [parsedItems[0]];
+
+    const flushRun = () => {
+        if (currentRun.length >= minRangeSize) {
+            result.push({
+                type: 'range',
+                start: currentRun[0].raw,
+                end: currentRun[currentRun.length - 1].raw,
+                count: currentRun.length,
+                items: currentRun.map(item => item.raw),
+            });
+        } else {
+            for (const item of currentRun) {
+                result.push({
+                    type: 'single',
+                    value: item.raw,
+                });
+            }
+        }
+    };
+
+    for (let i = 1; i < parsedItems.length; i++) {
+        const prev = currentRun[currentRun.length - 1];
+        const curr = parsedItems[i];
+        const sameFormat =
+            prev.numVal !== null &&
+            curr.numVal !== null &&
+            prev.prefix === curr.prefix &&
+            prev.suffix === curr.suffix &&
+            (prev.numLen === curr.numLen || (prev.numStr[0] !== '0' && curr.numStr[0] !== '0'));
+
+        if (sameFormat && curr.numVal === prev.numVal + one) {
+            currentRun.push(curr);
+        } else {
+            flushRun();
+            currentRun = [curr];
+        }
+    }
+    flushRun();
+
+    return result;
 };
 
 
@@ -405,12 +525,13 @@ const ExternalScannerPage = ({ onScanSuccess, onCancel, persistent = false }) =>
             if (e.key === 'Enter') {
                 if (buffer.trim().length >= 2) {
                     e.preventDefault();
-                    onScanSuccess(buffer.trim());
+                    const check = detectConcatenatedBarcode(buffer);
+                    onScanSuccess(check.kind === 'concatenated_batch' ? buffer.trim() : check.normalized);
                 }
                 buffer = '';
             } else if (e.key && e.key.length === 1) {
                 buffer += e.key;
-                timeout = setTimeout(() => { buffer = ''; }, 500);
+                timeout = setTimeout(() => { buffer = ''; }, 250);
             }
         };
 
@@ -425,7 +546,10 @@ const ExternalScannerPage = ({ onScanSuccess, onCancel, persistent = false }) =>
 
     const handleSubmit = (e) => {
         e.preventDefault();
-        const scannedValue = manualInput.trim() || inputRef.current?.value.trim();
+        const rawValue = manualInput.trim() || inputRef.current?.value.trim();
+        if (!rawValue) return;
+        const check = detectConcatenatedBarcode(rawValue);
+        const scannedValue = check.kind === 'concatenated_batch' ? rawValue : check.normalized;
         if (scannedValue) {
             onScanSuccess(scannedValue);
             setManualInput('');
@@ -457,7 +581,11 @@ const ExternalScannerPage = ({ onScanSuccess, onCancel, persistent = false }) =>
                         spellCheck="false"
                         placeholder="Scan or type barcode / serial..."
                         value={manualInput}
-                        onChange={(e) => setManualInput(e.target.value)}
+                        onChange={(e) => {
+                            const val = e.target.value;
+                            const check = detectDoubledBarcode(val);
+                            setManualInput(check.isDoubled ? check.normalized : val);
+                        }}
                         className="flex-1 px-3.5 py-2.5 bg-zinc-800 border border-zinc-700 rounded-xl text-white font-mono text-sm placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
                     />
                     <button
@@ -580,7 +708,7 @@ const StockManagerApp = ({
   const [error, setError] = useState(null);
   const [successMessage, setSuccessMessage] = useState(null);
   const [expandedGroup, setExpandedGroup] = useState(null);
-  const [newItem, setNewItem] = useState({ name: '', description: '', barcodes: '', firstSerial: '', lastSerial: '', barcode: '', quantity: '' });
+  const [newItem, setNewItem] = useState({ name: '', location: '', description: '', barcodes: '', firstSerial: '', lastSerial: '', barcode: '', quantity: '' });
   const [addMode, setAddMode] = useState('range'); // 'range' or 'list'
   const [addItemsError, setAddItemsError] = useState(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -625,6 +753,16 @@ const StockManagerApp = ({
   const [isAddItemTypeModalOpen, setIsAddItemTypeModalOpen] = useState(false);
   const [expandedItemTypeGroups, setExpandedItemTypeGroups] = useState({});
   const [expandedSubCategory, setExpandedSubCategory] = useState({});
+  const [viewingBarcodesItemType, setViewingBarcodesItemType] = useState(null);
+  const [barcodeViewerSearch, setBarcodeViewerSearch] = useState('');
+  const [barcodeViewerTab, setBarcodeViewerTab] = useState('ranges');
+  const [barcodeViewerSelectedRange, setBarcodeViewerSelectedRange] = useState(null);
+  const [barcodeViewerLimit, setBarcodeViewerLimit] = useState(120);
+  const [copiedBarcodeText, setCopiedBarcodeText] = useState(null);
+  const [isCleanDoubledSerialsModalOpen, setIsCleanDoubledSerialsModalOpen] = useState(false);
+  const [selectedDoubledIds, setSelectedDoubledIds] = useState({});
+  const [serialCleanupChoices, setSerialCleanupChoices] = useState({});
+  const [isCleaningDoubledSerials, setIsCleaningDoubledSerials] = useState(false);
 
   const [teams, setTeams] = useState([]);
   const [teamsLoading, setTeamsLoading] = useState(true);
@@ -632,6 +770,16 @@ const StockManagerApp = ({
   const [newTeamInfo, setNewTeamInfo] = useState({ name: '', type: TeamType.TEAM, barcode: '' });
   const [expandedTeamGroups, setExpandedTeamGroups] = useState({});
   const [isAddTeamModalOpen, setIsAddTeamModalOpen] = useState(false);
+
+  const [dbTeamTypes, setDbTeamTypes] = useState([]);
+  const [teamTypesLoading, setTeamTypesLoading] = useState(true);
+  const [teamTypesUsingFallback, setTeamTypesUsingFallback] = useState(false);
+  const [isManageTeamTypesModalOpen, setIsManageTeamTypesModalOpen] = useState(false);
+  const [teamTypeSearchTerm, setTeamTypeSearchTerm] = useState('');
+  const [isAddTeamTypeModalOpen, setIsAddTeamTypeModalOpen] = useState(false);
+  const [newTeamTypeName, setNewTeamTypeName] = useState('');
+  const [editingTeamType, setEditingTeamType] = useState(null);
+  const [editTeamTypeName, setEditTeamTypeName] = useState('');
   
   const [suppliers, setSuppliers] = useState([]);
   const [suppliersLoading, setSuppliersLoading] = useState(true);
@@ -836,6 +984,10 @@ const StockManagerApp = ({
   const [transferSearchQuery, setTransferSearchQuery] = useState('');
   const [transferSearchError, setTransferSearchError] = useState(null);
   const [isTransferScanning, setIsTransferScanning] = useState(false);
+  const [transferLocationMode, setTransferLocationMode] = useState('range'); // 'range' | 'quantity_range' | 'quantity'
+  const [transferLocationRange, setTransferLocationRange] = useState({ firstSerial: '', lastSerial: '', quantityCount: '' });
+  const [isTransferRangePreviewExpanded, setIsTransferRangePreviewExpanded] = useState(false);
+  const [transferRangeScanTarget, setTransferRangeScanTarget] = useState(null); // null | 'first' | 'last'
 
   // --- Assigned Stock Team Transfer State ---
   const [isTransferTeamModalOpen, setIsTransferTeamModalOpen] = useState(false);
@@ -866,6 +1018,9 @@ const StockManagerApp = ({
   
   const navigateTo = useCallback((view) => {
     setError(null);
+    if (view === View.ADD_ITEM) {
+      setNewItem(prev => ({ ...prev, location: '' }));
+    }
     setCurrentView(view);
   }, []);
 
@@ -892,6 +1047,7 @@ const StockManagerApp = ({
       const listener = CapacitorApp.addListener('backButton', () => {
         // Priority 1: Close any open modal or error popup
         if (error) { setError(null); return; }
+        if (transferRangeScanTarget) { setTransferRangeScanTarget(null); return; }
         if (isTransferLocationModalOpen) { setIsTransferLocationModalOpen(false); return; }
         if (isTransferTeamModalOpen) { setIsTransferTeamModalOpen(false); return; }
         if (scannedItem) { setScannedItem(null); return; }
@@ -1249,6 +1405,57 @@ const StockManagerApp = ({
     }
   }, [isTrainingMode]);
 
+  const fetchTeamTypes = useCallback(async () => {
+    setTeamTypesLoading(true);
+    if (isTrainingMode) {
+      const tt = trainingManager.getTeamTypes();
+      if (tt && tt.length > 0) {
+        setDbTeamTypes(tt);
+      } else {
+        setDbTeamTypes(DEFAULT_TEAM_TYPES.map((name, idx) => ({ id: -(idx + 1), name })));
+      }
+      setTeamTypesUsingFallback(false);
+      setTeamTypesLoading(false);
+      return;
+    }
+    try {
+      const { data, error } = await supabase.from('team_types').select('*').order('name');
+      if (error) throw error;
+
+      if (!data || data.length === 0) {
+        const seedRows = DEFAULT_TEAM_TYPES.map(name => ({ name }));
+        const { data: insertedData, error: seedError } = await supabase
+          .from('team_types')
+          .insert(seedRows)
+          .select();
+        if (seedError) {
+          console.warn('Could not seed team_types table:', seedError);
+          setDbTeamTypes(DEFAULT_TEAM_TYPES.map((name, idx) => ({ id: `default-${idx}`, name })));
+        } else {
+          setDbTeamTypes((insertedData || []).sort((a, b) => a.name.localeCompare(b.name)));
+        }
+      } else {
+        setDbTeamTypes(data);
+      }
+      setTeamTypesUsingFallback(false);
+    } catch (err) {
+      console.warn('Could not fetch team_types (table might not exist yet). Using local fallback.', err);
+      let fallbackTypes = null;
+      try {
+        const cached = JSON.parse(localStorage.getItem('custom_team_types_cache') || 'null');
+        if (Array.isArray(cached) && cached.length > 0) {
+          fallbackTypes = cached;
+        }
+      } catch (e) {}
+      setDbTeamTypes(
+        fallbackTypes || DEFAULT_TEAM_TYPES.map((name, idx) => ({ id: `default-${idx}`, name }))
+      );
+      setTeamTypesUsingFallback(true);
+    } finally {
+      setTeamTypesLoading(false);
+    }
+  }, [isTrainingMode]);
+
   const fetchSuppliers = useCallback(async () => {
     setSuppliersLoading(true);
     if (isTrainingMode) {
@@ -1374,12 +1581,13 @@ const StockManagerApp = ({
   useEffect(() => {
     fetchItemTypes();
     fetchTeams();
+    fetchTeamTypes();
     fetchCategories();
     fetchSuppliers();
     fetchLocations();
     fetchUnrecognizedScans();
     fetchSupplierPartNumbers();
-  }, [fetchItemTypes, fetchTeams, fetchCategories, fetchSuppliers, fetchLocations, fetchUnrecognizedScans, fetchSupplierPartNumbers]);
+  }, [fetchItemTypes, fetchTeams, fetchTeamTypes, fetchCategories, fetchSuppliers, fetchLocations, fetchUnrecognizedScans, fetchSupplierPartNumbers]);
 
   const itemTypeBarcodesMap = useMemo(() => {
     const map = {};
@@ -1418,6 +1626,162 @@ const StockManagerApp = ({
     }
     return map;
   }, [stock, itemTypes]);
+
+  const compressedBarcodesByItemType = useMemo(() => {
+    const map = {};
+    if (!itemTypes) return map;
+    for (const type of itemTypes) {
+      const list = itemTypeBarcodesMap[type.name] || (type.barcode ? [String(type.barcode).trim()] : []);
+      const compressed = compressBarcodesToRanges(list);
+      map[type.name] = compressed;
+      if (type.id) {
+        map[type.id] = compressed;
+      }
+    }
+    return map;
+  }, [itemTypes, itemTypeBarcodesMap]);
+
+  const openBarcodesModal = useCallback((type, initialSearch = '', initialTab = null) => {
+    const associated = itemTypeBarcodesMap[type.name] || (type.barcode ? [String(type.barcode)] : []);
+    const compressed = compressedBarcodesByItemType[type.name] || [];
+    const hasRanges = compressed.some(entry => entry.type === 'range');
+    setViewingBarcodesItemType(type);
+    setBarcodeViewerSearch(initialSearch);
+    setBarcodeViewerSelectedRange(null);
+    setBarcodeViewerLimit(120);
+    setCopiedBarcodeText(null);
+    setBarcodeViewerTab(initialTab || (initialSearch ? 'all' : (hasRanges || associated.length > 10 ? 'ranges' : 'all')));
+  }, [itemTypeBarcodesMap, compressedBarcodesByItemType]);
+
+  const doubledSerialCandidates = useMemo(() => {
+    if (!stock || stock.length === 0) return [];
+    const existingLowerBarcodes = new Set(
+      stock.map(s => String(s.barcode || '').trim().toLowerCase()).filter(Boolean)
+    );
+    const seenCleanedInBatch = new Set();
+    const candidates = [];
+    for (const item of stock) {
+      const check = detectConcatenatedBarcode(item.barcode);
+      if (check.isCorrupted && check.segments.length >= 2) {
+        const firstSegment = check.segments[0];
+        const lastSegment = check.segments[check.segments.length - 1];
+        const isBatchConcat = check.kind === 'concatenated_batch' && firstSegment !== lastSegment;
+        const selectedChoice = isBatchConcat ? (serialCleanupChoices[item.id] === 'first' ? 'first' : 'last') : 'last';
+        const cleaned = selectedChoice === 'first' ? firstSegment : lastSegment;
+        if (!cleaned) continue;
+
+        const cleanedLower = cleaned.toLowerCase();
+        const existsInStock = existingLowerBarcodes.has(cleanedLower);
+        const duplicateInBatch = seenCleanedInBatch.has(cleanedLower);
+        seenCleanedInBatch.add(cleanedLower);
+
+        candidates.push({
+          id: item.id,
+          name: item.name,
+          location: item.location,
+          assigned_to: item.assigned_to,
+          original: check.original,
+          cleaned,
+          kind: check.kind,
+          segments: check.segments,
+          firstSegment,
+          lastSegment,
+          selectedChoice,
+          firstExistsInStock: existingLowerBarcodes.has(firstSegment.toLowerCase()),
+          lastExistsInStock: existingLowerBarcodes.has(lastSegment.toLowerCase()),
+          repeatCount: check.repeatCount,
+          hasCollision: existsInStock || duplicateInBatch,
+          collisionReason: existsInStock
+            ? `"${cleaned}" already exists in stock`
+            : (duplicateInBatch ? `Another corrupted record also cleans to "${cleaned}"` : null),
+        });
+      }
+    }
+    return candidates;
+  }, [stock, serialCleanupChoices]);
+
+  const openCleanDoubledSerialsModal = useCallback(() => {
+    setSerialCleanupChoices({});
+    const initial = {};
+    if (stock && stock.length > 0) {
+      const existingLowerBarcodes = new Set(
+        stock.map(s => String(s.barcode || '').trim().toLowerCase()).filter(Boolean)
+      );
+      const seenCleanedInBatch = new Set();
+      for (const item of stock) {
+        const check = detectConcatenatedBarcode(item.barcode);
+        if (check.isCorrupted && check.segments.length >= 2) {
+          const cleaned = check.segments[check.segments.length - 1];
+          const cleanedLower = cleaned.toLowerCase();
+          const hasCollision = existingLowerBarcodes.has(cleanedLower) || seenCleanedInBatch.has(cleanedLower);
+          seenCleanedInBatch.add(cleanedLower);
+          if (!hasCollision) {
+            initial[item.id] = true;
+          }
+        }
+      }
+    }
+    setSelectedDoubledIds(initial);
+    setIsCleanDoubledSerialsModalOpen(true);
+  }, [stock]);
+
+  const handleCleanDoubledSerials = useCallback(async () => {
+    const toFix = doubledSerialCandidates.filter(c => selectedDoubledIds[c.id] && !c.hasCollision);
+    if (toFix.length === 0) return;
+
+    setIsCleaningDoubledSerials(true);
+    setError(null);
+    try {
+      if (isTrainingMode) {
+        const fixById = new Map(toFix.map(c => [c.id, c.cleaned]));
+        const updatedStock = stock.map(item =>
+          fixById.has(item.id) ? { ...item, barcode: fixById.get(item.id) } : item
+        );
+        trainingManager.setStock(updatedStock);
+        setStock(trainingManager.getStock());
+      } else {
+        const batchSize = 25;
+        for (let i = 0; i < toFix.length; i += batchSize) {
+          const chunk = toFix.slice(i, i + batchSize);
+          await Promise.all(
+            chunk.map(async (c) => {
+              const { error: stockErr } = await supabase
+                .from('stock_items')
+                .update({ barcode: c.cleaned })
+                .eq('id', c.id);
+              if (stockErr) throw stockErr;
+
+              await supabase
+                .from('stock_movements')
+                .update({ item_barcode: c.cleaned })
+                .eq('item_id', c.id)
+                .eq('item_barcode', c.original);
+
+              await supabase
+                .from('stock_movements')
+                .update({ item_barcode: c.cleaned })
+                .is('item_id', null)
+                .eq('item_barcode', c.original);
+
+              await supabase
+                .from('unrecognized_scans')
+                .update({ barcode: c.cleaned })
+                .eq('barcode', c.original);
+            })
+          );
+        }
+        await refetchStock();
+        await fetchUnrecognizedScans();
+      }
+
+      addToast(`Cleaned ${toFix.length} doubled/joined serial number${toFix.length !== 1 ? 's' : ''}.`, 'success');
+      setIsCleanDoubledSerialsModalOpen(false);
+    } catch (err) {
+      setError(`Failed to clean serials: ${err.message}`);
+    } finally {
+      setIsCleaningDoubledSerials(false);
+    }
+  }, [doubledSerialCandidates, selectedDoubledIds, isTrainingMode, stock, setStock, refetchStock, fetchUnrecognizedScans, addToast]);
 
   // Maps item_type_id -> array of SupplierPartNumber records
   const supplierPartNumbersByItemTypeId = useMemo(() => {
@@ -1839,10 +2203,25 @@ const StockManagerApp = ({
     setIsReturnRangeModalOpen(true);
   }, [returnContext.location, returnContext.team, activeLocation, displayLocations, assignmentFilters.team, calculateReturnRangeQuantity]);
 
-  const handleScanSuccess = useCallback(async (decodedText) => {
+  const handleScanSuccess = useCallback(async (rawDecodedText) => {
     setError(null);
+    const scanCheck = detectConcatenatedBarcode(rawDecodedText);
+    if (scanCheck.kind === 'concatenated_batch') {
+      playBeep('error');
+      triggerScanFeedback('error');
+      addToast(
+        `Joined barcode scan blocked (${scanCheck.segments.join(' + ')}). Please scan one barcode at a time.`,
+        'error',
+        scanCheck.original
+      );
+      return;
+    }
+    const decodedText = scanCheck.normalized || String(rawDecodedText ?? '').trim();
+    if (scanCheck.isDoubled) {
+      addToast(`Doubled scan detected — cleaned to ${decodedText}`, 'warning');
+    }
     try {
-        const trimmedScan = String(decodedText).trim();
+        const trimmedScan = decodedText;
         const lowerScan = trimmedScan.toLowerCase();
         const strippedScan = lowerScan.replace(/[\s\-_]/g, '');
         const partLookup = partNumberLookupMap[lowerScan] || (strippedScan ? partNumberLookupMap[strippedScan] : null);
@@ -2817,7 +3196,22 @@ const StockManagerApp = ({
     }
 
     setNewItem(prev => {
-        const updated = { ...prev, [name]: value };
+        let nextValue = value;
+        if (name === 'barcode' || name === 'firstSerial' || name === 'lastSerial') {
+            const check = detectDoubledBarcode(value);
+            if (check.isDoubled) {
+                nextValue = check.normalized;
+            }
+        } else if (name === 'barcodes') {
+            nextValue = value
+                .split('\n')
+                .map(line => {
+                    const check = detectDoubledBarcode(line);
+                    return check.isDoubled ? check.normalized : line;
+                })
+                .join('\n');
+        }
+        const updated = { ...prev, [name]: nextValue };
         
         if (name === 'name') {
             updated.barcode = '';
@@ -2850,7 +3244,7 @@ const StockManagerApp = ({
 
   const handleCancelAddItem = () => {
     navigateTo(View.LIST);
-    setNewItem({ name: '', description: '', barcodes: '', firstSerial: '', lastSerial: '', barcode: '', quantity: '' });
+    setNewItem({ name: '', location: '', description: '', barcodes: '', firstSerial: '', lastSerial: '', barcode: '', quantity: '' });
     setAddMode('range');
     setAddItemsError(null);
     setNewItemBarcodeSelection('');
@@ -2859,8 +3253,10 @@ const StockManagerApp = ({
   const serialsProcessingResult = useMemo(() => {
     if (addMode === 'range') {
         const { firstSerial, lastSerial } = newItem;
-        const start = firstSerial.trim();
-        const end = lastSerial.trim();
+        const startCheck = detectConcatenatedBarcode(firstSerial);
+        const endCheck = detectConcatenatedBarcode(lastSerial);
+        const start = startCheck.kind === 'concatenated_batch' ? startCheck.original : startCheck.normalized;
+        const end = endCheck.kind === 'concatenated_batch' ? endCheck.original : endCheck.normalized;
         
         if (!start || !end) return { serials: [], error: null };
         
@@ -2879,7 +3275,8 @@ const StockManagerApp = ({
         return { serials: expanded, error: null };
     } else if (addMode === 'quantity_range') {
         const { firstSerial, quantity } = newItem;
-        const start = firstSerial.trim();
+        const startCheck = detectConcatenatedBarcode(firstSerial);
+        const start = startCheck.kind === 'concatenated_batch' ? startCheck.original : startCheck.normalized;
         const qty = parseInt(quantity, 10);
         
         if (!start || isNaN(qty) || qty < 1) return { serials: [], error: null };
@@ -2901,7 +3298,18 @@ const StockManagerApp = ({
         const text = newItem.barcodes;
         if (!text.trim()) return { serials: [], error: null };
 
-        const lines = text.split('\n').map(line => line.trim()).filter(Boolean);
+        const rawLines = text.split('\n').map(line => line.trim()).filter(Boolean);
+        const lines = [];
+        for (let idx = 0; idx < rawLines.length; idx++) {
+            const check = detectConcatenatedBarcode(rawLines[idx]);
+            if (check.kind === 'concatenated_batch') {
+                return {
+                    serials: [],
+                    error: `Line ${idx + 1} ("${check.original}") contains joined serial numbers (${check.segments.join(' + ')}). Please put one serial number per line.`
+                };
+            }
+            lines.push(check.normalized);
+        }
         
         if (lines.length > 1000) {
             return { serials: [], error: `List is too long. A maximum of 1000 items can be added at once, but you have provided ${lines.length}.` };
@@ -2946,6 +3354,11 @@ const StockManagerApp = ({
             throw new Error("Please select an item type from the dropdown.");
         }
 
+        const itemLocation = (newItem.location || '').trim();
+        if (!itemLocation) {
+            throw new Error("Please select a storehouse / location before adding stock.");
+        }
+
         const isMeterCategory = (selectedItemType?.category || '').toLowerCase() === 'meters' || selectedItemType?.category === StockCategory.METERS;
         const isTypeUnique = Boolean(selectedItemType?.is_unique || isMeterCategory);
 
@@ -2966,7 +3379,6 @@ const StockManagerApp = ({
                 throw new Error(`The following serial numbers already exist: ${duplicates.slice(0, 5).join(', ')}${duplicates.length > 5 ? '...' : ''}. No items were added.`);
             }
 
-            const itemLocation = newItem.location || (dashboardFilters.location !== 'All' ? dashboardFilters.location : (displayLocations[0] || Location.LEADING_STORES));
             const supplierPurchasePrice = getItemSupplierPurchasePrice({ name: selectedItemType?.name || name });
             itemsToAdd = barcodes.map(barcode => ({
                 name,
@@ -2977,10 +3389,15 @@ const StockManagerApp = ({
             }));
 
         } else { // Not a unique item type
-            const { barcode, quantity: quantityStr } = newItem;
+            const { barcode: rawBarcode, quantity: quantityStr } = newItem;
+            const barcodeCheck = detectConcatenatedBarcode(rawBarcode);
+            if (barcodeCheck.kind === 'concatenated_batch') {
+                throw new Error(`Joined serial/barcode detected ("${barcodeCheck.original}" looks like ${barcodeCheck.segments.join(' + ')}). Please enter a single barcode.`);
+            }
+            const cleanBarcode = barcodeCheck.normalized;
             const quantity = parseInt(quantityStr, 10);
 
-            if (!barcode.trim()) {
+            if (!cleanBarcode) {
                 throw new Error("Please provide a serial number / barcode.");
             }
             if (isNaN(quantity) || quantity < 1) {
@@ -2988,24 +3405,23 @@ const StockManagerApp = ({
             }
 
             // Ensure this barcode isn't already assigned to a unique item or meter in stock
-            const existingBarcodes = await getExistingBarcodes([barcode.trim()]);
+            const existingBarcodes = await getExistingBarcodes([cleanBarcode]);
             if (existingBarcodes.size > 0) {
-                const existingMatches = stock.filter(s => s.barcode === barcode.trim());
+                const existingMatches = stock.filter(s => s.barcode === cleanBarcode);
                 const isExistingMeterOrUnique = existingMatches.some(s => {
                     const matchType = itemTypes.find(it => it.name === s.name);
                     return Boolean(matchType?.is_unique || (matchType?.category || '').toLowerCase() === 'meters');
                 });
                 if (isExistingMeterOrUnique) {
-                    throw new Error(`The serial number / barcode "${barcode.trim()}" is already assigned to an existing unique meter in stock. Duplicate unique serial numbers cannot be added.`);
+                    throw new Error(`The serial number / barcode "${cleanBarcode}" is already assigned to an existing unique meter in stock. Duplicate unique serial numbers cannot be added.`);
                 }
             }
 
-            const itemLocation = newItem.location || (dashboardFilters.location !== 'All' ? dashboardFilters.location : (displayLocations[0] || Location.LEADING_STORES));
-            const supplierPurchasePrice = getItemSupplierPurchasePrice({ name: selectedItemType?.name || name, barcode: barcode.trim() });
+            const supplierPurchasePrice = getItemSupplierPurchasePrice({ name: selectedItemType?.name || name, barcode: cleanBarcode });
             itemsToAdd = Array.from({ length: quantity }, () => ({
                 name,
                 description,
-                barcode: barcode.trim(),
+                barcode: cleanBarcode,
                 location: itemLocation,
                 purchase_price: supplierPurchasePrice,
             }));
@@ -3033,8 +3449,10 @@ const StockManagerApp = ({
     }
     
     const { firstSerial, lastSerial } = newScannedItemDetails;
-    const start = firstSerial?.trim();
-    const end = lastSerial?.trim();
+    const startCheck = detectConcatenatedBarcode(firstSerial);
+    const endCheck = detectConcatenatedBarcode(lastSerial);
+    const start = startCheck.kind === 'concatenated_batch' ? startCheck.original : startCheck.normalized;
+    const end = endCheck.kind === 'concatenated_batch' ? endCheck.original : endCheck.normalized;
     
     if (!start || !end) return { serials: [], error: null };
     
@@ -3092,6 +3510,11 @@ const StockManagerApp = ({
             successCount = itemsToAdd.length;
 
         } else {
+            const barcodeCheck = detectConcatenatedBarcode(newScannedItemDetails.barcode);
+            if (barcodeCheck.kind === 'concatenated_batch') {
+                throw new Error(`Joined serial/barcode detected ("${barcodeCheck.original}" looks like ${barcodeCheck.segments.join(' + ')}). Please enter a single barcode.`);
+            }
+            const cleanScannedBarcode = barcodeCheck.normalized;
             const quantity = parseInt(newScannedItemDetails.quantity, 10);
             if (isNaN(quantity) || quantity < 1) {
                 throw new Error("Please enter a valid quantity.");
@@ -3100,29 +3523,29 @@ const StockManagerApp = ({
                 if (quantity > 1) {
                     throw new Error("Cannot add multiple unique items with the same serial number.");
                 }
-                const existing = await getExistingBarcodes([newScannedItemDetails.barcode.trim()]);
+                const existing = await getExistingBarcodes([cleanScannedBarcode]);
                 if (existing.size > 0) {
-                    throw new Error(`An item with serial number "${newScannedItemDetails.barcode.trim()}" already exists in stock.`);
+                    throw new Error(`An item with serial number "${cleanScannedBarcode}" already exists in stock.`);
                 }
             } else {
-                const existingBarcodes = await getExistingBarcodes([newScannedItemDetails.barcode.trim()]);
+                const existingBarcodes = await getExistingBarcodes([cleanScannedBarcode]);
                 if (existingBarcodes.size > 0) {
-                    const existingMatches = stock.filter(s => s.barcode === newScannedItemDetails.barcode.trim());
+                    const existingMatches = stock.filter(s => s.barcode === cleanScannedBarcode);
                     const isExistingMeterOrUnique = existingMatches.some(s => {
                         const matchType = itemTypes.find(it => it.name === s.name);
                         return Boolean(matchType?.is_unique || (matchType?.category || '').toLowerCase() === 'meters');
                     });
                     if (isExistingMeterOrUnique) {
-                        throw new Error(`The serial number / barcode "${newScannedItemDetails.barcode.trim()}" is already assigned to a unique meter in stock.`);
+                        throw new Error(`The serial number / barcode "${cleanScannedBarcode}" is already assigned to a unique meter in stock.`);
                     }
                 }
             }
             const targetLocation = newScannedItemDetails.location || (dashboardFilters.location !== 'All' ? dashboardFilters.location : (displayLocations[0] || Location.LEADING_STORES));
-            const supplierPurchasePrice = parseFloat(newScannedItemDetails.purchase_price) || getItemSupplierPurchasePrice({ name: newScannedItemDetails.name, barcode: newScannedItemDetails.barcode });
+            const supplierPurchasePrice = parseFloat(newScannedItemDetails.purchase_price) || getItemSupplierPurchasePrice({ name: newScannedItemDetails.name, barcode: cleanScannedBarcode });
             itemsToAdd = Array.from({ length: quantity }, () => ({
                 name: newScannedItemDetails.name,
                 description: newScannedItemDetails.description,
-                barcode: newScannedItemDetails.barcode,
+                barcode: cleanScannedBarcode,
                 location: targetLocation,
                 purchase_price: supplierPurchasePrice,
             }));
@@ -4403,6 +4826,22 @@ const StockManagerApp = ({
                if (error) throw error;
                await fetchTeams();
              }
+        } else if (actionType === 'DELETE_TEAM_TYPE') {
+             if (isTrainingMode) {
+               trainingManager.deleteTeamType(item.id);
+               await fetchTeamTypes();
+             } else if (teamTypesUsingFallback || String(item.id).startsWith('local-') || String(item.id).startsWith('default-')) {
+               const next = dbTeamTypes.filter(t => t.id !== item.id && t.name.toLowerCase() !== item.name.toLowerCase());
+               try {
+                 localStorage.setItem('custom_team_types_cache', JSON.stringify(next));
+               } catch (e) {}
+               setDbTeamTypes(next);
+             } else {
+               const { error } = await supabase.from('team_types').delete().eq('id', item.id);
+               if (error) throw error;
+               await fetchTeamTypes();
+             }
+             addToast(`Team type "${item.name}" deleted`, 'success');
         } else if (actionType === 'DELETE_SUPPLIER') {
              if (isTrainingMode) {
                trainingManager.deleteSupplier(item.id);
@@ -4762,6 +5201,148 @@ const StockManagerApp = ({
         item: team
     });
   };
+
+  const handleAddTeamType = async (e) => {
+    if (e && e.preventDefault) e.preventDefault();
+    const trimmed = newTeamTypeName.trim();
+    if (!trimmed) return;
+
+    const isDuplicate = displayTeamTypes.some(t => t.name.toLowerCase() === trimmed.toLowerCase());
+    if (isDuplicate) {
+      setError(`A team type named "${trimmed}" already exists.`);
+      return;
+    }
+
+    setError(null);
+    setIsSubmitting(true);
+    try {
+      if (isTrainingMode) {
+        trainingManager.addTeamType({ name: trimmed });
+        await fetchTeamTypes();
+      } else if (teamTypesUsingFallback) {
+        const next = [...dbTeamTypes, { id: `local-${Date.now()}`, name: trimmed }].sort((a, b) => a.name.localeCompare(b.name));
+        try {
+          localStorage.setItem('custom_team_types_cache', JSON.stringify(next));
+        } catch (err) {}
+        setDbTeamTypes(next);
+      } else {
+        const { error: insertErr } = await supabase.from('team_types').insert([{ name: trimmed }]);
+        if (insertErr) {
+          if (insertErr.code === '42P01' || insertErr.message?.includes('does not exist')) {
+            const next = [...dbTeamTypes, { id: `local-${Date.now()}`, name: trimmed }].sort((a, b) => a.name.localeCompare(b.name));
+            try {
+              localStorage.setItem('custom_team_types_cache', JSON.stringify(next));
+            } catch (err) {}
+            setDbTeamTypes(next);
+            setTeamTypesUsingFallback(true);
+          } else {
+            throw insertErr;
+          }
+        } else {
+          await fetchTeamTypes();
+        }
+      }
+
+      setNewTeamTypeName('');
+      setIsAddTeamTypeModalOpen(false);
+      setNewTeamInfo(prev => ({ ...prev, type: trimmed }));
+      if (editingTeam) {
+        setEditingTeam(prev => ({ ...prev, type: trimmed }));
+      }
+      addToast(`Team type "${trimmed}" added`, 'success');
+    } catch (err) {
+      setError(`Failed to add team type: ${err.message}`);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleUpdateTeamType = async (e) => {
+    if (e && e.preventDefault) e.preventDefault();
+    if (!editingTeamType) return;
+    const trimmed = editTeamTypeName.trim();
+    if (!trimmed) return;
+    const oldName = editingTeamType.name;
+
+    const isDuplicate = displayTeamTypes.some(
+      t => t.name.toLowerCase() === trimmed.toLowerCase() && t.name.toLowerCase() !== oldName.toLowerCase()
+    );
+    if (isDuplicate) {
+      setError(`Another team type named "${trimmed}" already exists.`);
+      return;
+    }
+
+    setError(null);
+    setIsSubmitting(true);
+    try {
+      if (isTrainingMode) {
+        trainingManager.updateTeamType(editingTeamType.id, { name: trimmed });
+        await Promise.all([fetchTeamTypes(), fetchTeams()]);
+      } else if (teamTypesUsingFallback || String(editingTeamType.id).startsWith('local-') || String(editingTeamType.id).startsWith('default-')) {
+        const next = dbTeamTypes
+          .map(t => (t.id === editingTeamType.id || t.name === oldName) ? { ...t, name: trimmed } : t)
+          .sort((a, b) => a.name.localeCompare(b.name));
+        try {
+          localStorage.setItem('custom_team_types_cache', JSON.stringify(next));
+        } catch (err) {}
+        setDbTeamTypes(next);
+        try {
+          await supabase.from('teams').update({ type: trimmed }).eq('type', oldName);
+        } catch (err) {
+          console.warn('Could not cascade team type rename to teams:', err);
+        }
+        await fetchTeams();
+      } else {
+        const { error: updateErr } = await supabase
+          .from('team_types')
+          .update({ name: trimmed })
+          .eq('id', editingTeamType.id);
+        if (updateErr) throw updateErr;
+
+        try {
+          await supabase.from('teams').update({ type: trimmed }).eq('type', oldName);
+        } catch (err) {
+          console.warn('Could not cascade team type rename to teams:', err);
+        }
+        await Promise.all([fetchTeamTypes(), fetchTeams()]);
+      }
+
+      if (newTeamInfo.type === oldName) {
+        setNewTeamInfo(prev => ({ ...prev, type: trimmed }));
+      }
+      if (editingTeam && editingTeam.type === oldName) {
+        setEditingTeam(prev => ({ ...prev, type: trimmed }));
+      }
+
+      setEditingTeamType(null);
+      setEditTeamTypeName('');
+      addToast(`Team type renamed to "${trimmed}"`, 'success');
+    } catch (err) {
+      setError(`Failed to update team type: ${err.message}`);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleDeleteTeamType = (teamType) => {
+    if (displayTeamTypes.length <= 1) {
+      setError('At least one team type must remain.');
+      return;
+    }
+    const inUseCount = teams.filter(t => (t.type || TeamType.TEAM) === teamType.name).length;
+    if (inUseCount > 0) {
+      setError(`Cannot delete team type "${teamType.name}" because ${inUseCount} team(s) are currently assigned to it. Reassign or edit those teams first.`);
+      return;
+    }
+
+    setConfirmationModal({
+      isOpen: true,
+      title: 'Delete Team Type',
+      message: `Are you sure you want to delete the team type "${teamType.name}"?`,
+      actionType: 'DELETE_TEAM_TYPE',
+      item: teamType
+    });
+  };
   
   const handleAddLocation = async (e) => {
     e.preventDefault();
@@ -4927,6 +5508,131 @@ const StockManagerApp = ({
       .filter(it => it.totalInStock > 0);
   }, [itemTypes, stock, transferLocationData.fromLocation]);
 
+  const selectedTransferItemType = useMemo(() => {
+    if (!transferLocationData.itemName) return null;
+    return itemTypes.find(it => it.name === transferLocationData.itemName) || null;
+  }, [itemTypes, transferLocationData.itemName]);
+
+  const isSelectedTransferItemUnique = useMemo(() => {
+    if (!selectedTransferItemType) return false;
+    return Boolean(
+      selectedTransferItemType.is_unique ||
+      (selectedTransferItemType.category || '').toLowerCase() === 'meters' ||
+      selectedTransferItemType.category === StockCategory.METERS
+    );
+  }, [selectedTransferItemType]);
+
+  const transferRangeProcessingResult = useMemo(() => {
+    const empty = {
+      serials: [],
+      error: null,
+      entries: [],
+      readyToTransfer: [],
+      otherLocationItems: [],
+      assignedItems: [],
+      wrongItemItems: [],
+      notFoundSerials: [],
+    };
+    if (!isSelectedTransferItemUnique || transferLocationData.specificItem || transferLocationMode === 'quantity') {
+      return empty;
+    }
+
+    const start = transferLocationRange.firstSerial?.trim() || '';
+    const end = transferLocationRange.lastSerial?.trim() || '';
+    const qtyNum = parseInt(transferLocationRange.quantityCount, 10);
+
+    let expansion = null;
+    if (transferLocationMode === 'quantity_range') {
+      if (!start || !transferLocationRange.quantityCount) {
+        return empty;
+      }
+      if (isNaN(qtyNum) || qtyNum < 1) {
+        return { ...empty, error: 'Quantity must be at least 1.' };
+      }
+      if (qtyNum > 2000) {
+        return { ...empty, error: 'Range is too large. A maximum of 2000 items can be transferred at once.' };
+      }
+      expansion = expandRangeByQuantity(start, qtyNum);
+    } else {
+      if (!start || !end) {
+        return empty;
+      }
+      expansion = expandRange(start, end);
+    }
+
+    if (expansion.error) {
+      return { ...empty, error: expansion.error };
+    }
+
+    const expanded = expansion.result || [];
+    if (expanded.length > 2000) {
+      return {
+        ...empty,
+        error: `Range is too large. A maximum of 2000 items can be transferred at once, but this range contains ${expanded.length}.`,
+      };
+    }
+
+    const stockByLowerBarcode = new Map();
+    for (const item of stock) {
+      if (!item.barcode) continue;
+      const key = String(item.barcode).trim().toLowerCase();
+      if (!stockByLowerBarcode.has(key)) {
+        stockByLowerBarcode.set(key, []);
+      }
+      stockByLowerBarcode.get(key).push(item);
+    }
+
+    const fromLoc = transferLocationData.fromLocation;
+    const targetItemName = transferLocationData.itemName;
+
+    const entries = [];
+    const readyToTransfer = [];
+    const otherLocationItems = [];
+    const assignedItems = [];
+    const wrongItemItems = [];
+    const notFoundSerials = [];
+
+    for (const serial of expanded) {
+      const candidates = stockByLowerBarcode.get(serial.toLowerCase()) || [];
+      if (candidates.length === 0) {
+        notFoundSerials.push(serial);
+        entries.push({ serial, status: 'not_found', item: null });
+        continue;
+      }
+
+      const matchedItem =
+        candidates.find(c => (!targetItemName || c.name === targetItemName) && c.assigned_to === Team.UNASSIGNED && c.location === fromLoc) ||
+        candidates.find(c => (!targetItemName || c.name === targetItemName) && c.assigned_to === Team.UNASSIGNED) ||
+        candidates.find(c => !targetItemName || c.name === targetItemName) ||
+        candidates[0];
+
+      if (targetItemName && matchedItem.name !== targetItemName) {
+        wrongItemItems.push(matchedItem);
+        entries.push({ serial, status: 'wrong_item', item: matchedItem });
+      } else if (matchedItem.assigned_to && matchedItem.assigned_to !== Team.UNASSIGNED) {
+        assignedItems.push(matchedItem);
+        entries.push({ serial, status: 'assigned', item: matchedItem });
+      } else if (matchedItem.location !== fromLoc) {
+        otherLocationItems.push(matchedItem);
+        entries.push({ serial, status: 'other_location', item: matchedItem });
+      } else {
+        readyToTransfer.push(matchedItem);
+        entries.push({ serial, status: 'ready', item: matchedItem });
+      }
+    }
+
+    return {
+      serials: expanded,
+      error: null,
+      entries,
+      readyToTransfer,
+      otherLocationItems,
+      assignedItems,
+      wrongItemItems,
+      notFoundSerials,
+    };
+  }, [isSelectedTransferItemUnique, transferLocationData.specificItem, transferLocationData.fromLocation, transferLocationData.itemName, transferLocationMode, transferLocationRange, stock]);
+
   const handleLookupTransferItem = useCallback((queryToLookup) => {
     const rawQuery = (typeof queryToLookup === 'string' ? queryToLookup : transferSearchQuery).trim();
     if (!rawQuery) return;
@@ -5055,6 +5761,20 @@ const StockManagerApp = ({
       quantity: 1,
       specificItem: preselectedItem || null,
     });
+    const initialType = itemTypes.find(it => it.name === initialName);
+    const initialIsUnique = Boolean(
+      initialType?.is_unique ||
+      (initialType?.category || '').toLowerCase() === 'meters' ||
+      initialType?.category === StockCategory.METERS
+    );
+    setTransferLocationMode(initialIsUnique ? 'range' : 'quantity');
+    setTransferLocationRange({
+      firstSerial: preselectedItem?.barcode || '',
+      lastSerial: '',
+      quantityCount: '',
+    });
+    setIsTransferRangePreviewExpanded(false);
+    setTransferRangeScanTarget(null);
     setTransferSearchQuery('');
     setTransferSearchError(null);
     setIsTransferScanning(false);
@@ -5078,9 +5798,26 @@ const StockManagerApp = ({
     setError(null);
     try {
       let itemIdsToTransfer = [];
+      let transferredLabel = '';
 
       if (specificItem) {
         itemIdsToTransfer = [specificItem.id];
+        transferredLabel = `${specificItem.name} (${specificItem.barcode})`;
+      } else if (isSelectedTransferItemUnique && (transferLocationMode === 'range' || transferLocationMode === 'quantity_range')) {
+        if (transferRangeProcessingResult.error) {
+          throw new Error(transferRangeProcessingResult.error);
+        }
+        if (transferRangeProcessingResult.serials.length === 0) {
+          throw new Error("Please enter a serial range or starting serial and quantity to transfer.");
+        }
+        if (transferRangeProcessingResult.readyToTransfer.length === 0) {
+          throw new Error(`None of the serial numbers in that range are available in stock at ${fromLocation}.`);
+        }
+        itemIdsToTransfer = transferRangeProcessingResult.readyToTransfer.map(i => i.id);
+        const readySerials = transferRangeProcessingResult.readyToTransfer.map(i => i.barcode).filter(Boolean);
+        transferredLabel = readySerials.length > 1
+          ? `${itemIdsToTransfer.length}x ${itemName} (${readySerials[0]} → ${readySerials[readySerials.length - 1]})`
+          : `${itemIdsToTransfer.length}x ${itemName}${readySerials[0] ? ` (${readySerials[0]})` : ''}`;
       } else {
         const qty = parseInt(quantity, 10);
         if (isNaN(qty) || qty < 1) {
@@ -5100,16 +5837,19 @@ const StockManagerApp = ({
           throw new Error(`Cannot transfer ${qty} units. Only ${availableItems.length} available at ${fromLocation}.`);
         }
         itemIdsToTransfer = availableItems.slice(0, qty).map(i => i.id);
+        transferredLabel = `${itemIdsToTransfer.length}x ${itemName}`;
       }
 
       await bulkUpdateAssignments(itemIdsToTransfer, toLocation, Team.UNASSIGNED, selectedProfile.name);
       await refetchStock();
 
-      const transferredLabel = specificItem ? `${specificItem.name} (${specificItem.barcode})` : `${itemIdsToTransfer.length}x ${itemName}`;
       setSuccessMessage(`Successfully transferred ${transferredLabel} from ${fromLocation} to ${toLocation}.`);
       setTimeout(() => setSuccessMessage(null), 3500);
       setIsTransferLocationModalOpen(false);
       setTransferLocationData({ itemName: '', fromLocation: '', toLocation: '', quantity: 1, specificItem: null });
+      setTransferLocationRange({ firstSerial: '', lastSerial: '', quantityCount: '' });
+      setIsTransferRangePreviewExpanded(false);
+      setTransferRangeScanTarget(null);
     } catch (err) {
       setError(`Failed to transfer stock location: ${err.message}`);
     } finally {
@@ -5560,6 +6300,22 @@ const StockManagerApp = ({
         return acc;
     }, {});
   }, [filteredStock]);
+
+  const displayTeamTypes = useMemo(() => {
+    const base = (dbTeamTypes && dbTeamTypes.length > 0)
+      ? dbTeamTypes
+      : DEFAULT_TEAM_TYPES.map((name, idx) => ({ id: `default-${idx}`, name }));
+    const seen = new Set(base.map(t => t.name.toLowerCase()));
+    const combined = [...base];
+    (teams || []).forEach((team, idx) => {
+      const tName = (team.type || TeamType.TEAM).trim();
+      if (tName && !seen.has(tName.toLowerCase())) {
+        seen.add(tName.toLowerCase());
+        combined.push({ id: `team-ref-${idx}`, name: tName, isVirtual: true });
+      }
+    });
+    return combined.sort((a, b) => a.name.localeCompare(b.name));
+  }, [dbTeamTypes, teams]);
 
   const groupedTeams = useMemo(() => {
     if (!teams) return {};
@@ -6050,22 +6806,23 @@ const StockManagerApp = ({
   };
 
   const { isAddFormInvalid, addFormButtonText } = useMemo(() => {
+    const hasLocation = Boolean((newItem.location || '').trim());
     if (!selectedItemType) {
         return { isAddFormInvalid: true, addFormButtonText: 'Add Item(s)' };
     }
     const isMeterCat = (selectedItemType?.category || '').toLowerCase() === 'meters' || selectedItemType?.category === StockCategory.METERS;
     const isTypeUnique = Boolean(selectedItemType?.is_unique || isMeterCat);
     if (isTypeUnique) {
-        const invalid = !!addItemsError || processedSerials.length === 0;
+        const invalid = !hasLocation || !!addItemsError || processedSerials.length === 0;
         const text = processedSerials.length > 0 ? `Add ${processedSerials.length} Item(s)` : 'Add Item(s)';
         return { isAddFormInvalid: invalid, addFormButtonText: text };
     } else {
         const quantity = parseInt(newItem.quantity, 10);
-        const invalid = !newItem.barcode.trim() || isNaN(quantity) || quantity < 1;
+        const invalid = !hasLocation || !newItem.barcode.trim() || isNaN(quantity) || quantity < 1;
         const text = !isNaN(quantity) && quantity > 0 ? `Add ${quantity} Item(s)` : 'Add Item(s)';
         return { isAddFormInvalid: invalid, addFormButtonText: text };
     }
-  }, [selectedItemType, addItemsError, processedSerials, newItem.barcode, newItem.quantity]);
+  }, [selectedItemType, newItem.location, addItemsError, processedSerials, newItem.barcode, newItem.quantity]);
 
   const headerTitle = currentView === View.LIST ? `Hi, ${selectedProfile?.name}` : (viewConfig[currentView]?.title || 'Bregan MainsFlow Stock');
 
@@ -6167,7 +6924,7 @@ const StockManagerApp = ({
                   </button>
               </div>
               <div className="mt-2 text-center">
-                  <span className="text-[10px] font-medium text-zinc-400 dark:text-zinc-500 tracking-wider">V0.17</span>
+                  <span className="text-[10px] font-medium text-zinc-400 dark:text-zinc-500 tracking-wider">V0.19</span>
               </div>
           </div>
         </aside>
@@ -7543,15 +8300,30 @@ const StockManagerApp = ({
                                     <select
                                       id="new-item-location"
                                       name="location"
-                                      value={newItem.location || (activeLocation !== 'All' ? activeLocation : (displayLocations[0] || Location.LEADING_STORES))}
+                                      value={newItem.location || ''}
                                       onChange={handleNewItemChange}
-                                      className={formInputStyle}
+                                      className={`mt-1 block w-full px-3 py-2 rounded-md shadow-sm sm:text-sm focus:outline-none transition-all ${
+                                        !newItem.location
+                                          ? 'border-2 border-amber-500 dark:border-amber-400 bg-amber-50/70 dark:bg-amber-950/30 text-amber-900 dark:text-amber-100 font-semibold ring-2 ring-amber-400/30 focus:ring-amber-500 focus:border-amber-500'
+                                          : `${formInputStyle} border-emerald-500/70 dark:border-emerald-600/70`
+                                      }`}
                                       required
                                     >
+                                      <option value="" disabled>-- Please select storehouse / location --</option>
                                       {displayLocations.map(loc => (
                                         <option key={loc} value={loc}>{loc}</option>
                                       ))}
                                     </select>
+                                    {!newItem.location ? (
+                                      <div className="mt-1.5 flex items-center gap-1.5 text-xs font-semibold text-amber-700 dark:text-amber-400">
+                                        <AlertTriangleIcon className="w-3.5 h-3.5 shrink-0" />
+                                        <span>Required: Please choose which storehouse this stock is being added to.</span>
+                                      </div>
+                                    ) : (
+                                      <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
+                                        Stock will be added to <strong>{newItem.location}</strong>.
+                                      </p>
+                                    )}
                                   </div>
                                 </div>
                                 <div>
@@ -7875,12 +8647,31 @@ const StockManagerApp = ({
                             </div>
 
                             <div className="bg-white dark:bg-zinc-800/50 rounded-lg shadow-sm border border-zinc-200 dark:border-zinc-700">
-                                <div className="p-4 border-b border-zinc-200 dark:border-zinc-700 flex justify-between items-center">
+                                <div className="p-4 border-b border-zinc-200 dark:border-zinc-700 flex justify-between items-center flex-wrap gap-2">
                                     <h2 className="text-lg font-semibold text-zinc-900 dark:text-white">Manage Item Types</h2>
-                                    <button onClick={() => setIsAddItemTypeModalOpen(true)} className="px-3 py-1.5 bg-blue-600 text-white text-sm font-medium rounded-md hover:bg-blue-700 transition-colors flex items-center space-x-2 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 dark:focus:ring-offset-zinc-800">
-                                      <AddIcon className="w-4 h-4" />
-                                      <span>Add New</span>
-                                    </button>
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <button
+                                        type="button"
+                                        onClick={openCleanDoubledSerialsModal}
+                                        className={`px-3 py-1.5 text-xs sm:text-sm font-medium rounded-md transition-colors flex items-center space-x-1.5 border ${
+                                          doubledSerialCandidates.length > 0
+                                            ? 'bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-300 dark:bg-amber-900/30 dark:hover:bg-amber-900/50 dark:text-amber-200 dark:border-amber-700 font-semibold'
+                                            : 'bg-zinc-100 hover:bg-zinc-200 dark:bg-zinc-700 dark:hover:bg-zinc-600 text-zinc-700 dark:text-zinc-200 border-zinc-200 dark:border-zinc-600'
+                                        }`}
+                                        title="Scan stock for accidentally doubled or joined serial numbers (e.g. H26WU192301H26WU192310)"
+                                      >
+                                        <AlertTriangleIcon className={`w-4 h-4 ${doubledSerialCandidates.length > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-zinc-500 dark:text-zinc-400'}`} />
+                                        <span>
+                                          {doubledSerialCandidates.length > 0
+                                            ? `Fix Serials (${doubledSerialCandidates.length})`
+                                            : 'Check Serials'}
+                                        </span>
+                                      </button>
+                                      <button onClick={() => setIsAddItemTypeModalOpen(true)} className="px-3 py-1.5 bg-blue-600 text-white text-sm font-medium rounded-md hover:bg-blue-700 transition-colors flex items-center space-x-2 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 dark:focus:ring-offset-zinc-800">
+                                        <AddIcon className="w-4 h-4" />
+                                        <span>Add New</span>
+                                      </button>
+                                    </div>
                                                                 </div>
                                 <div className="p-3 bg-zinc-50 dark:bg-zinc-800/80 border-b border-zinc-200 dark:border-zinc-700">
                                     <div className="relative">
@@ -7945,31 +8736,103 @@ const StockManagerApp = ({
                                                                            </span>
                                                                        );
                                                                    })()}
-                                                                   <div className="flex items-center gap-1.5 mt-2 flex-wrap">
-                                                                       <span className="text-xs text-zinc-500 dark:text-zinc-400 flex items-center gap-1 font-medium">
-                                                                           <BarcodeIcon className="w-3.5 h-3.5 text-zinc-400 dark:text-zinc-500" />
-                                                                           Internal Barcodes:
-                                                                       </span>
-                                                                       {associatedBarcodes.length > 0 ? (
-                                                                           associatedBarcodes.map(barcode => {
-                                                                               const isSearchMatch = adminItemTypeSearchTerm.trim() && barcode.toLowerCase().includes(adminItemTypeSearchTerm.toLowerCase().trim());
-                                                                               return (
-                                                                                   <span 
-                                                                                       key={barcode} 
-                                                                                       className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-mono border transition-all ${
-                                                                                           isSearchMatch 
-                                                                                               ? 'bg-amber-100 text-amber-900 border-amber-400 dark:bg-amber-900/50 dark:text-amber-200 dark:border-amber-600 ring-1 ring-amber-400 font-semibold' 
-                                                                                               : 'bg-blue-50 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300 border-blue-200 dark:border-blue-800'
-                                                                                       }`}
-                                                                                   >
-                                                                                       {barcode}
-                                                                                   </span>
-                                                                               );
-                                                                           })
-                                                                       ) : (
-                                                                           <span className="text-xs text-zinc-400 dark:text-zinc-500 italic">None assigned</span>
-                                                                       )}
-                                                                   </div>
+                                                                   {(() => {
+                                                                       const compressedEntries = compressedBarcodesByItemType[type.name] || compressBarcodesToRanges(associatedBarcodes);
+                                                                       const searchLower = adminItemTypeSearchTerm.trim().toLowerCase();
+                                                                       const searchMatches = searchLower
+                                                                           ? associatedBarcodes.filter(bc => bc.toLowerCase().includes(searchLower))
+                                                                           : [];
+                                                                       const MAX_SEARCH_MATCH_CHIPS = 4;
+                                                                       const visibleSearchMatches = searchMatches.slice(0, MAX_SEARCH_MATCH_CHIPS);
+                                                                       const hiddenSearchMatchesCount = Math.max(0, searchMatches.length - visibleSearchMatches.length);
+
+                                                                       const MAX_INLINE_CHIPS = searchMatches.length > 0 ? 3 : 5;
+                                                                       const visibleEntries = compressedEntries.slice(0, MAX_INLINE_CHIPS);
+                                                                       const hiddenEntriesCount = Math.max(0, compressedEntries.length - visibleEntries.length);
+
+                                                                       return (
+                                                                           <div className="flex items-center gap-1.5 mt-2 flex-wrap">
+                                                                               <span className="text-xs text-zinc-500 dark:text-zinc-400 flex items-center gap-1 font-medium">
+                                                                                   <BarcodeIcon className="w-3.5 h-3.5 text-zinc-400 dark:text-zinc-500" />
+                                                                                   <span>{type.is_unique && associatedBarcodes.length > 1 ? 'Serials / Barcodes' : 'Internal Barcodes'}:</span>
+                                                                                   {associatedBarcodes.length > 1 && (
+                                                                                       <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-zinc-200/80 dark:bg-zinc-700 text-zinc-700 dark:text-zinc-200">
+                                                                                           {associatedBarcodes.length.toLocaleString()}
+                                                                                       </span>
+                                                                                   )}
+                                                                               </span>
+                                                                               {associatedBarcodes.length > 0 ? (
+                                                                                   <>
+                                                                                       {visibleSearchMatches.map(barcode => (
+                                                                                           <span
+                                                                                               key={`match-${barcode}`}
+                                                                                               className="inline-flex items-center px-2 py-0.5 rounded text-xs font-mono border bg-amber-100 text-amber-900 border-amber-400 dark:bg-amber-900/50 dark:text-amber-200 dark:border-amber-600 ring-1 ring-amber-400 font-semibold"
+                                                                                           >
+                                                                                               {barcode}
+                                                                                           </span>
+                                                                                       ))}
+                                                                                       {hiddenSearchMatchesCount > 0 && (
+                                                                                           <button
+                                                                                               type="button"
+                                                                                               onClick={() => openBarcodesModal(type, adminItemTypeSearchTerm.trim(), 'all')}
+                                                                                               className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-amber-50 text-amber-800 dark:bg-amber-900/30 dark:text-amber-300 border border-amber-300 dark:border-amber-700 hover:bg-amber-100 dark:hover:bg-amber-900/50 transition-colors"
+                                                                                           >
+                                                                                               +{hiddenSearchMatchesCount.toLocaleString()} matching
+                                                                                           </button>
+                                                                                       )}
+                                                                                       {visibleEntries.map(entry => {
+                                                                                           if (entry.type === 'range') {
+                                                                                               const rangeMatchesSearch = searchLower && (
+                                                                                                   entry.start.toLowerCase().includes(searchLower) ||
+                                                                                                   entry.end.toLowerCase().includes(searchLower)
+                                                                                               );
+                                                                                               return (
+                                                                                                   <button
+                                                                                                       key={`range-${entry.start}-${entry.end}`}
+                                                                                                       type="button"
+                                                                                                       onClick={() => openBarcodesModal(type, '', 'ranges')}
+                                                                                                       title={`Click to inspect range ${entry.start} – ${entry.end} (${entry.count.toLocaleString()} items)`}
+                                                                                                       className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-xs font-mono border transition-colors ${
+                                                                                                           rangeMatchesSearch
+                                                                                                               ? 'bg-amber-50 text-amber-900 border-amber-300 dark:bg-amber-900/30 dark:text-amber-200 dark:border-amber-700 hover:bg-amber-100 dark:hover:bg-amber-900/50'
+                                                                                                               : 'bg-blue-50 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300 border-blue-200 dark:border-blue-800 hover:bg-blue-100 dark:hover:bg-blue-900/60'
+                                                                                                       }`}
+                                                                                                   >
+                                                                                                       <span>{entry.start} &ndash; {entry.end}</span>
+                                                                                                       <span className="font-sans text-[10px] font-semibold px-1.5 py-0.2 rounded bg-blue-100 dark:bg-blue-800/80 text-blue-800 dark:text-blue-200">
+                                                                                                           {entry.count.toLocaleString()}
+                                                                                                       </span>
+                                                                                                   </button>
+                                                                                               );
+                                                                                           }
+                                                                                           if (visibleSearchMatches.includes(entry.value)) return null;
+                                                                                           return (
+                                                                                               <span
+                                                                                                   key={entry.value}
+                                                                                                   className="inline-flex items-center px-2 py-0.5 rounded text-xs font-mono border bg-blue-50 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300 border-blue-200 dark:border-blue-800"
+                                                                                               >
+                                                                                                   {entry.value}
+                                                                                               </span>
+                                                                                           );
+                                                                                       })}
+                                                                                       {(hiddenEntriesCount > 0 || associatedBarcodes.length > 5) && (
+                                                                                           <button
+                                                                                               type="button"
+                                                                                               onClick={() => openBarcodesModal(type, searchMatches.length > 0 ? adminItemTypeSearchTerm.trim() : '')}
+                                                                                               className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium text-blue-600 dark:text-blue-400 bg-white dark:bg-zinc-800 border border-zinc-300 dark:border-zinc-600 hover:bg-zinc-50 dark:hover:bg-zinc-700 transition-colors"
+                                                                                           >
+                                                                                               {hiddenEntriesCount > 0
+                                                                                                   ? `+${hiddenEntriesCount.toLocaleString()} more • View all (${associatedBarcodes.length.toLocaleString()})`
+                                                                                                   : `View / Search all (${associatedBarcodes.length.toLocaleString()})`}
+                                                                                           </button>
+                                                                                       )}
+                                                                                   </>
+                                                                               ) : (
+                                                                                   <span className="text-xs text-zinc-400 dark:text-zinc-500 italic">None assigned</span>
+                                                                               )}
+                                                                           </div>
+                                                                       );
+                                                                   })()}
 
                                                                    {/* Supplier Part Numbers */}
                                                                    <div className="flex items-center gap-1.5 mt-2 flex-wrap">
@@ -8178,7 +9041,16 @@ const StockManagerApp = ({
                             <div className="bg-white dark:bg-zinc-800/50 rounded-lg shadow-sm border border-zinc-200 dark:border-zinc-700">
                                 <div className="p-4 border-b border-zinc-200 dark:border-zinc-700 flex justify-between items-center flex-wrap gap-2">
                                     <h2 className="text-lg font-semibold text-zinc-900 dark:text-white">Manage Teams</h2>
-                                    <div className="flex items-center gap-2">
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <button
+                                        type="button"
+                                        onClick={() => setIsManageTeamTypesModalOpen(true)}
+                                        className="px-3 py-1.5 bg-zinc-100 hover:bg-zinc-200 dark:bg-zinc-700 dark:hover:bg-zinc-600 text-zinc-700 dark:text-zinc-200 text-xs sm:text-sm font-medium rounded-md transition-colors flex items-center space-x-1.5"
+                                        title="Add, rename, or remove team types"
+                                      >
+                                        <UsersIcon className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                                        <span>Team Types</span>
+                                      </button>
                                       <button 
                                         type="button" 
                                         onClick={() => setIsPrintTeamBadgesModalOpen(true)} 
@@ -8201,7 +9073,7 @@ const StockManagerApp = ({
                                     {teams.length > 0 ? Object.entries(groupedTeams).map(([type, teamsOfType]) => (
                                       <div key={type} className="bg-white dark:bg-zinc-800 rounded-lg shadow-sm border border-zinc-200 dark:border-zinc-700 overflow-hidden">
                                         <button onClick={() => setExpandedTeamGroups(prev => ({...prev, [type]: !prev[type]}))} className="w-full flex justify-between items-center p-3 text-left hover:bg-zinc-50 dark:hover:bg-zinc-700/50 transition-colors">
-                                          <h3 className="font-semibold text-zinc-800 dark:text-zinc-100">{type}s ({teamsOfType.length})</h3>
+                                          <h3 className="font-semibold text-zinc-800 dark:text-zinc-100">{formatTeamTypeGroupLabel(type)} ({teamsOfType.length})</h3>
                                           <ChevronDownIcon className={`w-5 h-5 text-zinc-400 transition-transform ${expandedTeamGroups[type] ? 'rotate-180' : ''}`} />
                                         </button>
                                         {expandedTeamGroups[type] && (
@@ -8388,10 +9260,14 @@ const StockManagerApp = ({
                     className={`${formInputStyle} py-2.5`}
                 >
                     <option value="" disabled>Select a team...</option>
-                    {teams.map(team => (
-                        <option key={team.id} value={team.name}>
-                            {team.name} {team.barcode ? `(Barcode: ${team.barcode})` : ''}
-                        </option>
+                    {Object.entries(groupedTeams).map(([type, teamsOfType]) => (
+                        <optgroup key={type} label={formatTeamTypeGroupLabel(type)}>
+                            {teamsOfType.map(team => (
+                                <option key={team.id} value={team.name}>
+                                    {team.name} {team.barcode ? `(Barcode: ${team.barcode})` : ''}
+                                </option>
+                            ))}
+                        </optgroup>
                     ))}
                 </select>
 
@@ -8443,45 +9319,36 @@ const StockManagerApp = ({
                     {displayLocations.map(loc => <option key={loc} value={loc}>{loc}</option>)}
                 </select>
             </div>
-            <div className="flex flex-col-reverse sm:flex-row sm:justify-between items-center gap-2 pt-4 border-t border-zinc-200 dark:border-zinc-700">
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-4 border-t border-zinc-200 dark:border-zinc-700">
+                <button type="button" onClick={() => setIsReturnSetupModalOpen(false)} className="px-3.5 py-2 bg-white dark:bg-zinc-700 border border-zinc-300 dark:border-zinc-600 text-zinc-800 dark:text-zinc-200 rounded-md hover:bg-zinc-50 dark:hover:bg-zinc-600 transition-colors text-sm font-medium">Cancel</button>
+                <button
+                    type="button"
+                    onClick={() => {
+                        setIsReturnSetupModalOpen(false);
+                        handleOpenReturnRange({
+                            team: returnContext.team || 'All',
+                            location: returnContext.location
+                        });
+                    }}
+                    className="px-3.5 py-2 bg-purple-50 dark:bg-purple-900/30 border border-purple-300 dark:border-purple-700 text-purple-700 dark:text-purple-300 rounded-md hover:bg-purple-100 dark:hover:bg-purple-900/50 transition-colors text-sm font-semibold flex items-center justify-center gap-1.5"
+                >
+                    <BarcodeIcon className="w-4 h-4" />
+                    <span>Return Range</span>
+                </button>
                 <button 
                     type="button" 
-                    onClick={() => { setIsReturnSetupModalOpen(false); setIsScanReturnModeSelectionOpen(true); }}
-                    className="w-full sm:w-auto px-3 py-2 text-xs font-medium text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 rounded-md transition-colors text-center"
+                    disabled={!returnContext.team} 
+                    onClick={() => { 
+                        setIsReturnSetupModalOpen(false); 
+                        setScanMode('return-batch'); 
+                        setStagedReturnItems([]); 
+                        handleSetView(View.SCAN); 
+                    }} 
+                    className="px-4 py-2 bg-purple-600 text-white rounded-md hover:bg-purple-700 transition-colors text-sm font-semibold disabled:bg-purple-400 dark:disabled:bg-purple-800 disabled:cursor-not-allowed flex items-center justify-center gap-1.5 shadow-sm"
                 >
-                    Other Modes (Rapid / Qty / Range)
+                    <ScanIcon className="w-4 h-4" />
+                    <span>Scan Items to Return</span>
                 </button>
-                <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto justify-end">
-                    <button type="button" onClick={() => setIsReturnSetupModalOpen(false)} className="px-3.5 py-2 bg-white dark:bg-zinc-700 border border-zinc-300 dark:border-zinc-600 text-zinc-800 dark:text-zinc-200 rounded-md hover:bg-zinc-50 dark:hover:bg-zinc-600 transition-colors text-sm font-medium">Cancel</button>
-                    <button
-                        type="button"
-                        onClick={() => {
-                            setIsReturnSetupModalOpen(false);
-                            handleOpenReturnRange({
-                                team: returnContext.team || 'All',
-                                location: returnContext.location
-                            });
-                        }}
-                        className="px-3.5 py-2 bg-purple-50 dark:bg-purple-900/30 border border-purple-300 dark:border-purple-700 text-purple-700 dark:text-purple-300 rounded-md hover:bg-purple-100 dark:hover:bg-purple-900/50 transition-colors text-sm font-semibold flex items-center justify-center gap-1.5"
-                    >
-                        <BarcodeIcon className="w-4 h-4" />
-                        <span>Return Range</span>
-                    </button>
-                    <button 
-                        type="button" 
-                        disabled={!returnContext.team} 
-                        onClick={() => { 
-                            setIsReturnSetupModalOpen(false); 
-                            setScanMode('return-batch'); 
-                            setStagedReturnItems([]); 
-                            handleSetView(View.SCAN); 
-                        }} 
-                        className="px-4 py-2 bg-purple-600 text-white rounded-md hover:bg-purple-700 transition-colors text-sm font-semibold disabled:bg-purple-400 dark:disabled:bg-purple-800 disabled:cursor-not-allowed flex items-center justify-center gap-1.5 shadow-sm"
-                    >
-                        <ScanIcon className="w-4 h-4" />
-                        <span>Scan Items to Return</span>
-                    </button>
-                </div>
             </div>
         </div>
       </Modal>
@@ -8964,11 +9831,19 @@ const StockManagerApp = ({
                 <div>
                     <label htmlFor="assign-team" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300 mb-1">Assign to Team / Surveyor</label>
                     <select id="assign-team" required value={assignmentContext.team} onChange={(e) => setAssignmentContext(prev => ({ ...prev, team: e.target.value }))} className={`${formInputStyle} py-2.5`}>
-                        {teamsLoading ? <option disabled>Loading teams...</option> : teams.map(team => (
-                            <option key={team.id} value={team.name}>
-                                {team.name} {team.barcode ? `(Barcode: ${team.barcode})` : ''}
-                            </option>
-                        ))}
+                        {teamsLoading ? (
+                            <option disabled>Loading teams...</option>
+                        ) : (
+                            Object.entries(groupedTeams).map(([type, teamsOfType]) => (
+                                <optgroup key={type} label={formatTeamTypeGroupLabel(type)}>
+                                    {teamsOfType.map(team => (
+                                        <option key={team.id} value={team.name}>
+                                            {team.name} {team.barcode ? `(Barcode: ${team.barcode})` : ''}
+                                        </option>
+                                    ))}
+                                </optgroup>
+                            ))
+                        )}
                     </select>
 
                     <div className="mt-2.5 flex items-center gap-2">
@@ -9008,35 +9883,24 @@ const StockManagerApp = ({
                         </button>
                     </div>
                 </div>
-                <div className="flex flex-col-reverse sm:flex-row sm:justify-between items-center gap-2 pt-4 border-t border-zinc-200 dark:border-zinc-700">
+                <div className="flex items-center justify-end gap-2 pt-4 border-t border-zinc-200 dark:border-zinc-700">
+                    <button type="button" onClick={() => setIsAssignmentSetupModalOpen(false)} className="px-4 py-2 bg-white dark:bg-zinc-700 border border-zinc-300 dark:border-zinc-600 text-zinc-800 dark:text-zinc-200 rounded-md hover:bg-zinc-50 dark:hover:bg-zinc-600 transition-colors text-sm font-medium">Cancel</button>
                     <button 
                         type="button" 
                         disabled={!isAssignmentLocationSelected || !assignmentContext.team}
-                        onClick={() => { setIsAssignmentSetupModalOpen(false); setIsScanOutModeSelectionOpen(true); }}
                         title={!isAssignmentLocationSelected ? 'Select a storehouse / location first' : undefined}
-                        className="w-full sm:w-auto px-3 py-2 text-xs font-medium text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 rounded-md transition-colors text-center disabled:opacity-45 disabled:cursor-not-allowed disabled:hover:bg-transparent"
+                        onClick={() => { 
+                            if (!isAssignmentLocationSelected) return;
+                            setScanMode('out-batch'); 
+                            setStagedBatchItems([]); 
+                            setIsAssignmentSetupModalOpen(false); 
+                            handleSetView(View.SCAN); 
+                        }} 
+                        className="px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 transition-colors text-sm font-semibold disabled:bg-blue-400 dark:disabled:bg-blue-800 disabled:cursor-not-allowed focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 dark:focus:ring-offset-zinc-800 flex items-center justify-center gap-1.5 shadow-sm"
                     >
-                        Other Modes (Rapid / Qty / Range)
+                        <ScanIcon className="w-4 h-4" />
+                        <span>Scan Items to Sign Out</span>
                     </button>
-                    <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
-                        <button type="button" onClick={() => setIsAssignmentSetupModalOpen(false)} className="px-4 py-2 bg-white dark:bg-zinc-700 border border-zinc-300 dark:border-zinc-600 text-zinc-800 dark:text-zinc-200 rounded-md hover:bg-zinc-50 dark:hover:bg-zinc-600 transition-colors text-sm font-medium">Cancel</button>
-                        <button 
-                            type="button" 
-                            disabled={!isAssignmentLocationSelected || !assignmentContext.team}
-                            title={!isAssignmentLocationSelected ? 'Select a storehouse / location first' : undefined}
-                            onClick={() => { 
-                                if (!isAssignmentLocationSelected) return;
-                                setScanMode('out-batch'); 
-                                setStagedBatchItems([]); 
-                                setIsAssignmentSetupModalOpen(false); 
-                                handleSetView(View.SCAN); 
-                            }} 
-                            className="px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 transition-colors text-sm font-semibold disabled:bg-blue-400 dark:disabled:bg-blue-800 disabled:cursor-not-allowed focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 dark:focus:ring-offset-zinc-800 flex items-center justify-center gap-1.5 shadow-sm"
-                        >
-                            <ScanIcon className="w-4 h-4" />
-                            <span>Scan Items to Sign Out</span>
-                        </button>
-                    </div>
                 </div>
             </div>
           );
@@ -10460,7 +11324,10 @@ const StockManagerApp = ({
                             className={`${formInputStyle} font-mono`}
                             placeholder="e.g., H25YU360170"
                             value={newScannedItemDetails.lastSerial} 
-                            onChange={(e) => setNewScannedItemDetails(prev => ({...prev, lastSerial: e.target.value}))}
+                            onChange={(e) => {
+                                const check = detectDoubledBarcode(e.target.value);
+                                setNewScannedItemDetails(prev => ({...prev, lastSerial: check.isDoubled ? check.normalized : e.target.value}));
+                            }}
                             required
                         />
                     </div>
@@ -11176,26 +12043,40 @@ const StockManagerApp = ({
                              </div>
                              <input id="edit-type-barcode" type="text" placeholder="e.g. 501234567890" value={editingItemType.barcode || ''} onChange={(e) => setEditingItemType(prev => ({...prev, barcode: e.target.value}))} className={`${formInputStyle} !mt-0 pl-9 font-mono`} />
                          </div>
-                         {itemTypeBarcodesMap[editingItemType.name]?.length > 0 && (
-                             <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
-                                 <span className="text-xs text-zinc-500 dark:text-zinc-400">From stock:</span>
-                                 {itemTypeBarcodesMap[editingItemType.name].map(bc => (
-                                     <button
-                                         key={bc}
-                                         type="button"
-                                         onClick={() => setEditingItemType(prev => ({ ...prev, barcode: bc }))}
-                                         className={`text-xs font-mono px-2 py-0.5 rounded border transition-colors ${
-                                             editingItemType.barcode === bc
-                                                 ? "bg-blue-100 text-blue-800 dark:bg-blue-900/60 dark:text-blue-200 border-blue-400 font-semibold"
-                                                 : "bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 hover:bg-blue-50 dark:hover:bg-zinc-700 border-zinc-200 dark:border-zinc-700"
-                                         }`}
-                                         title="Click to set this as the master barcode"
-                                     >
-                                         {bc}
-                                     </button>
-                                 ))}
-                             </div>
-                         )}
+                         {itemTypeBarcodesMap[editingItemType.name]?.length > 0 && (() => {
+                             const editBarcodes = itemTypeBarcodesMap[editingItemType.name] || [];
+                             const previewBarcodes = editBarcodes.slice(0, 6);
+                             const remainingCount = editBarcodes.length - previewBarcodes.length;
+                             return (
+                                 <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
+                                     <span className="text-xs text-zinc-500 dark:text-zinc-400">From stock:</span>
+                                     {previewBarcodes.map(bc => (
+                                         <button
+                                             key={bc}
+                                             type="button"
+                                             onClick={() => setEditingItemType(prev => ({ ...prev, barcode: bc }))}
+                                             className={`text-xs font-mono px-2 py-0.5 rounded border transition-colors ${
+                                                 editingItemType.barcode === bc
+                                                     ? "bg-blue-100 text-blue-800 dark:bg-blue-900/60 dark:text-blue-200 border-blue-400 font-semibold"
+                                                     : "bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 hover:bg-blue-50 dark:hover:bg-zinc-700 border-zinc-200 dark:border-zinc-700"
+                                             }`}
+                                             title="Click to set this as the master barcode"
+                                         >
+                                             {bc}
+                                         </button>
+                                     ))}
+                                     {remainingCount > 0 && (
+                                         <button
+                                             type="button"
+                                             onClick={() => openBarcodesModal(editingItemType)}
+                                             className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline px-1.5 py-0.5"
+                                         >
+                                             +{remainingCount.toLocaleString()} more (View all)
+                                         </button>
+                                     )}
+                                 </div>
+                             );
+                         })()}
                      </div>
                      <div>
                          <label htmlFor="edit-type-supplier" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300">Supplier</label>
@@ -11276,17 +12157,530 @@ const StockManagerApp = ({
         )}
       </Modal>
 
-      <Modal isOpen={isAddTeamModalOpen} onClose={() => setIsAddTeamModalOpen(false)} title="Add New Team/Surveyor">
+      <Modal
+        isOpen={!!viewingBarcodesItemType}
+        onClose={() => {
+          setViewingBarcodesItemType(null);
+          setBarcodeViewerSelectedRange(null);
+        }}
+        title={viewingBarcodesItemType ? `Serials & Barcodes — ${viewingBarcodesItemType.name}` : 'Serials & Barcodes'}
+        maxWidth="max-w-2xl"
+      >
+        {viewingBarcodesItemType && (() => {
+          const allBarcodes = itemTypeBarcodesMap[viewingBarcodesItemType.name] || (viewingBarcodesItemType.barcode ? [String(viewingBarcodesItemType.barcode)] : []);
+          const allCompressed = compressedBarcodesByItemType[viewingBarcodesItemType.name] || compressBarcodesToRanges(allBarcodes);
+          const rangeCount = allCompressed.filter(e => e.type === 'range').length;
+          const query = barcodeViewerSearch.trim().toLowerCase();
+
+          const baseSerials = barcodeViewerSelectedRange ? barcodeViewerSelectedRange.items : allBarcodes;
+          const filteredSerials = query
+            ? baseSerials.filter(bc => bc.toLowerCase().includes(query))
+            : baseSerials;
+
+          const filteredCompressed = query
+            ? allCompressed.map(entry => {
+                if (entry.type === 'single') {
+                  return entry.value.toLowerCase().includes(query) ? entry : null;
+                }
+                const matchingItems = entry.items.filter(bc => bc.toLowerCase().includes(query));
+                if (matchingItems.length === 0) return null;
+                return { ...entry, matchingCount: matchingItems.length, matchingItems };
+              }).filter(Boolean)
+            : allCompressed;
+
+          const visibleSerials = filteredSerials.slice(0, barcodeViewerLimit);
+          const remainingSerials = Math.max(0, filteredSerials.length - visibleSerials.length);
+          const isEditingThisType = editingItemType && editingItemType.id === viewingBarcodesItemType.id;
+
+          const handleCopyText = async (text) => {
+            try {
+              if (navigator?.clipboard?.writeText) {
+                await navigator.clipboard.writeText(text);
+                setCopiedBarcodeText(text);
+                setTimeout(() => setCopiedBarcodeText(prev => (prev === text ? null : prev)), 1800);
+                addToast(`Copied "${text}"`, 'success');
+              }
+            } catch {
+              addToast('Could not copy to clipboard', 'error');
+            }
+          };
+
+          return (
+            <div className="space-y-4">
+              <div className="grid grid-cols-3 gap-2">
+                <div className="p-2.5 rounded-lg bg-zinc-50 dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-700">
+                  <p className="text-[11px] uppercase tracking-wider text-zinc-500 dark:text-zinc-400 font-semibold">Total Barcodes</p>
+                  <p className="text-lg font-bold text-zinc-900 dark:text-white mt-0.5">{allBarcodes.length.toLocaleString()}</p>
+                </div>
+                <div className="p-2.5 rounded-lg bg-zinc-50 dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-700">
+                  <p className="text-[11px] uppercase tracking-wider text-zinc-500 dark:text-zinc-400 font-semibold">Grouped Ranges</p>
+                  <p className="text-lg font-bold text-zinc-900 dark:text-white mt-0.5">{rangeCount.toLocaleString()}</p>
+                </div>
+                <div className="p-2.5 rounded-lg bg-zinc-50 dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-700 min-w-0">
+                  <p className="text-[11px] uppercase tracking-wider text-zinc-500 dark:text-zinc-400 font-semibold">Master Barcode</p>
+                  <p className="text-sm font-mono font-semibold text-zinc-900 dark:text-white mt-1 truncate" title={viewingBarcodesItemType.barcode || 'None set'}>
+                    {viewingBarcodesItemType.barcode || <span className="font-sans font-normal text-zinc-400 italic">None set</span>}
+                  </p>
+                </div>
+              </div>
+
+              <div className="relative">
+                <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
+                  <SearchIcon className="h-4 w-4 text-zinc-400" />
+                </div>
+                <input
+                  type="text"
+                  value={barcodeViewerSearch}
+                  onChange={(e) => {
+                    setBarcodeViewerSearch(e.target.value);
+                    setBarcodeViewerLimit(120);
+                  }}
+                  placeholder="Search serial number or barcode..."
+                  className={`${formInputStyle} !mt-0 pl-9 pr-9 font-mono`}
+                />
+                {barcodeViewerSearch && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBarcodeViewerSearch('');
+                      setBarcodeViewerLimit(120);
+                    }}
+                    className="absolute inset-y-0 right-0 pr-3 flex items-center text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200"
+                    title="Clear search"
+                  >
+                    <XIcon className="h-4 w-4" />
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-700 pb-2">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBarcodeViewerSelectedRange(null);
+                      setBarcodeViewerTab('ranges');
+                    }}
+                    className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors ${
+                      barcodeViewerTab === 'ranges'
+                        ? 'bg-blue-600 text-white shadow-xs'
+                        : 'bg-zinc-100 dark:bg-zinc-700/70 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700'
+                    }`}
+                  >
+                    Grouped Ranges ({filteredCompressed.length.toLocaleString()})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBarcodeViewerTab('all')}
+                    className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors ${
+                      barcodeViewerTab === 'all'
+                        ? 'bg-blue-600 text-white shadow-xs'
+                        : 'bg-zinc-100 dark:bg-zinc-700/70 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700'
+                    }`}
+                  >
+                    All Serials ({filteredSerials.length.toLocaleString()})
+                  </button>
+                </div>
+                <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                  {isEditingThisType ? 'Click a serial to set as master barcode' : 'Click any serial or range to copy'}
+                </span>
+              </div>
+
+              {barcodeViewerTab === 'ranges' ? (
+                <div className="max-h-80 overflow-y-auto space-y-2 pr-1">
+                  {filteredCompressed.length > 0 ? (
+                    filteredCompressed.map(entry => {
+                      if (entry.type === 'range') {
+                        const rangeLabel = `${entry.start} – ${entry.end}`;
+                        return (
+                          <div
+                            key={`modal-range-${entry.start}-${entry.end}`}
+                            className="p-2.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50/80 dark:bg-zinc-900/50 flex flex-wrap items-center justify-between gap-2"
+                          >
+                            <div className="flex items-center gap-2 flex-wrap min-w-0">
+                              <button
+                                type="button"
+                                onClick={() => handleCopyText(rangeLabel)}
+                                className="font-mono text-xs sm:text-sm font-semibold text-blue-700 dark:text-blue-300 hover:underline text-left"
+                                title="Click to copy range"
+                              >
+                                {entry.start} &ndash; {entry.end}
+                              </button>
+                              <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-blue-100 text-blue-800 dark:bg-blue-900/60 dark:text-blue-200">
+                                {entry.count.toLocaleString()} serials
+                              </span>
+                              {entry.matchingCount != null && (
+                                <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 dark:bg-amber-900/50 dark:text-amber-200">
+                                  {entry.matchingCount.toLocaleString()} matching
+                                </span>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setBarcodeViewerSelectedRange(entry);
+                                setBarcodeViewerLimit(120);
+                                setBarcodeViewerTab('all');
+                              }}
+                              className="px-2.5 py-1 text-xs font-medium rounded-md bg-white dark:bg-zinc-800 border border-zinc-300 dark:border-zinc-600 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-700 transition-colors"
+                            >
+                              Inspect Serials
+                            </button>
+                          </div>
+                        );
+                      }
+                      const isMaster = viewingBarcodesItemType.barcode === entry.value;
+                      return (
+                        <div
+                          key={`modal-single-${entry.value}`}
+                          className="p-2.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800/70 flex items-center justify-between gap-2"
+                        >
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isEditingThisType) {
+                                  setEditingItemType(prev => ({ ...prev, barcode: entry.value }));
+                                  setViewingBarcodesItemType(null);
+                                } else {
+                                  handleCopyText(entry.value);
+                                }
+                              }}
+                              className="font-mono text-xs sm:text-sm text-zinc-800 dark:text-zinc-100 hover:text-blue-600 dark:hover:text-blue-400"
+                            >
+                              {entry.value}
+                            </button>
+                            {isMaster && (
+                              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-200">
+                                Master
+                              </span>
+                            )}
+                          </div>
+                          <span className="text-[11px] text-zinc-400">Single</span>
+                        </div>
+                      );
+                    })
+                  ) : (
+                    <div className="py-8 text-center text-sm text-zinc-500 dark:text-zinc-400">
+                      No serials or ranges match "{barcodeViewerSearch}".
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {barcodeViewerSelectedRange && (
+                    <div className="p-2.5 rounded-md bg-blue-50 dark:bg-blue-900/25 border border-blue-200 dark:border-blue-800 flex items-center justify-between gap-2 text-xs">
+                      <span className="text-blue-900 dark:text-blue-200">
+                        Range: <strong className="font-mono">{barcodeViewerSelectedRange.start} &ndash; {barcodeViewerSelectedRange.end}</strong> ({barcodeViewerSelectedRange.count.toLocaleString()} serials)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBarcodeViewerSelectedRange(null);
+                          setBarcodeViewerLimit(120);
+                        }}
+                        className="font-semibold text-blue-700 dark:text-blue-300 hover:underline flex-shrink-0"
+                      >
+                        Show all
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="max-h-72 overflow-y-auto pr-1">
+                    {visibleSerials.length > 0 ? (
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                        {visibleSerials.map(bc => {
+                          const isMaster = viewingBarcodesItemType.barcode === bc;
+                          const isCopied = copiedBarcodeText === bc;
+                          return (
+                            <button
+                              key={bc}
+                              type="button"
+                              onClick={() => {
+                                if (isEditingThisType) {
+                                  setEditingItemType(prev => ({ ...prev, barcode: bc }));
+                                  setViewingBarcodesItemType(null);
+                                } else {
+                                  handleCopyText(bc);
+                                }
+                              }}
+                              title={isEditingThisType ? 'Click to set as master barcode' : 'Click to copy serial'}
+                              className={`px-2.5 py-1.5 rounded text-xs font-mono border text-left truncate transition-colors flex items-center justify-between gap-1 ${
+                                isCopied
+                                  ? 'bg-emerald-100 text-emerald-900 border-emerald-400 dark:bg-emerald-900/50 dark:text-emerald-200 dark:border-emerald-600'
+                                  : isMaster
+                                    ? 'bg-blue-100 text-blue-900 border-blue-400 dark:bg-blue-900/60 dark:text-blue-200 dark:border-blue-600 font-semibold'
+                                    : 'bg-zinc-50 dark:bg-zinc-900/60 text-zinc-800 dark:text-zinc-200 border-zinc-200 dark:border-zinc-700 hover:bg-blue-50 dark:hover:bg-blue-900/30 hover:border-blue-300 dark:hover:border-blue-700'
+                              }`}
+                            >
+                              <span className="truncate">{bc}</span>
+                              {isCopied && <span className="text-[10px] font-sans font-semibold flex-shrink-0">Copied</span>}
+                              {!isCopied && isMaster && <span className="text-[9px] font-sans font-semibold flex-shrink-0 text-blue-700 dark:text-blue-300">Master</span>}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="py-8 text-center text-sm text-zinc-500 dark:text-zinc-400">
+                        No serials match "{barcodeViewerSearch}".
+                      </div>
+                    )}
+                  </div>
+
+                  {remainingSerials > 0 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-zinc-200 dark:border-zinc-700 text-xs">
+                      <span className="text-zinc-500 dark:text-zinc-400">
+                        Showing {visibleSerials.length.toLocaleString()} of {filteredSerials.length.toLocaleString()}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setBarcodeViewerLimit(prev => prev + 120)}
+                          className="px-3 py-1.5 rounded-md bg-blue-50 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 font-semibold hover:bg-blue-100 dark:hover:bg-blue-900/60 transition-colors"
+                        >
+                          Load {Math.min(120, remainingSerials)} more
+                        </button>
+                        {remainingSerials <= 1000 && (
+                          <button
+                            type="button"
+                            onClick={() => setBarcodeViewerLimit(filteredSerials.length)}
+                            className="px-3 py-1.5 rounded-md bg-zinc-100 dark:bg-zinc-700 text-zinc-700 dark:text-zinc-200 font-medium hover:bg-zinc-200 dark:hover:bg-zinc-600 transition-colors"
+                          >
+                            Show all
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="flex justify-end pt-3 border-t border-zinc-200 dark:border-zinc-700">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setViewingBarcodesItemType(null);
+                    setBarcodeViewerSelectedRange(null);
+                  }}
+                  className="px-4 py-2 bg-white dark:bg-zinc-700 border border-zinc-300 dark:border-zinc-600 text-zinc-800 dark:text-zinc-200 rounded-md hover:bg-zinc-50 dark:hover:bg-zinc-600 transition-colors text-sm font-medium"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+      </Modal>
+
+      <Modal
+        isOpen={isCleanDoubledSerialsModalOpen}
+        onClose={() => !isCleaningDoubledSerials && setIsCleanDoubledSerialsModalOpen(false)}
+        title="Clean Up Doubled & Joined Serial Numbers"
+        maxWidth="max-w-2xl"
+      >
+        <div className="space-y-4">
+          <p className="text-xs sm:text-sm text-zinc-600 dark:text-zinc-300">
+            Detects both exact doubled serials (<span className="font-mono font-semibold">H26WU192321H26WU192321</span> &rarr; <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400">H26WU192321</span>) and batch-joined serials (<span className="font-mono font-semibold">H26WU192301H26WU192310</span> &rarr; <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400">H26WU192310</span>), updating matching stock and movement history safely.
+          </p>
+
+          {doubledSerialCandidates.length === 0 ? (
+            <div className="p-6 text-center rounded-lg border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50/70 dark:bg-emerald-950/30">
+              <CheckCircleIcon className="w-10 h-10 text-emerald-600 dark:text-emerald-400 mx-auto mb-2" />
+              <p className="text-sm font-semibold text-emerald-900 dark:text-emerald-200">No doubled or joined serial numbers found</p>
+              <p className="text-xs text-emerald-700 dark:text-emerald-300 mt-1">All serial numbers in stock look clean.</p>
+            </div>
+          ) : (
+            <>
+              <div className="flex items-center justify-between flex-wrap gap-2 text-xs text-zinc-500 dark:text-zinc-400">
+                <span>
+                  Found <strong>{doubledSerialCandidates.length}</strong> affected serial{doubledSerialCandidates.length !== 1 ? 's' : ''}
+                  {' '}({doubledSerialCandidates.filter(c => c.kind === 'exact_repeat').length} exact repeat,{' '}
+                  {doubledSerialCandidates.filter(c => c.kind === 'concatenated_batch').length} joined batch)
+                  {doubledSerialCandidates.some(c => c.hasCollision) ? ' — conflicts flagged below' : ''}
+                </span>
+                {doubledSerialCandidates.some(c => !c.hasCollision) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const safeCandidates = doubledSerialCandidates.filter(c => !c.hasCollision);
+                      const allSelected = safeCandidates.every(c => selectedDoubledIds[c.id]);
+                      if (allSelected) {
+                        setSelectedDoubledIds({});
+                      } else {
+                        const next = {};
+                        safeCandidates.forEach(c => { next[c.id] = true; });
+                        setSelectedDoubledIds(next);
+                      }
+                    }}
+                    className="font-semibold text-blue-600 dark:text-blue-400 hover:underline"
+                  >
+                    {doubledSerialCandidates.filter(c => !c.hasCollision).every(c => selectedDoubledIds[c.id])
+                      ? 'Deselect all'
+                      : 'Select all safe'}
+                  </button>
+                )}
+              </div>
+
+              <div className="max-h-80 overflow-y-auto divide-y divide-zinc-200 dark:divide-zinc-700 border border-zinc-200 dark:border-zinc-700 rounded-lg">
+                {doubledSerialCandidates.map(c => (
+                  <div
+                    key={c.id}
+                    className={`p-3 flex items-start gap-3 text-xs ${
+                      c.hasCollision
+                        ? 'bg-amber-50/70 dark:bg-amber-950/25'
+                        : 'bg-white dark:bg-zinc-900/40 hover:bg-zinc-50 dark:hover:bg-zinc-800/60'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      disabled={c.hasCollision || isCleaningDoubledSerials}
+                      checked={Boolean(selectedDoubledIds[c.id]) && !c.hasCollision}
+                      onChange={(e) => setSelectedDoubledIds(prev => ({ ...prev, [c.id]: e.target.checked }))}
+                      className="mt-1 h-4 w-4 rounded border-zinc-300 text-blue-600 focus:ring-blue-500 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                    />
+                    <div className="flex-1 min-w-0 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-semibold text-zinc-900 dark:text-zinc-100">{c.name}</span>
+                          <span className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                            c.kind === 'concatenated_batch'
+                              ? 'bg-purple-100 text-purple-800 dark:bg-purple-900/40 dark:text-purple-300'
+                              : 'bg-blue-100 text-blue-800 dark:bg-blue-900/40 dark:text-blue-300'
+                          }`}>
+                            {c.kind === 'concatenated_batch' ? 'Joined Batch' : `Repeated ${c.repeatCount}x`}
+                          </span>
+                        </div>
+                        <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                          {c.location} &bull; {c.assigned_to || 'Unassigned'}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 flex-wrap font-mono text-xs">
+                        <span className="px-1.5 py-0.5 rounded bg-red-50 dark:bg-red-900/30 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 line-through break-all">
+                          {c.original}
+                        </span>
+                        <span className="text-zinc-400">&rarr;</span>
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 font-semibold">
+                          {c.cleaned}
+                        </span>
+                      </div>
+                      {c.kind === 'concatenated_batch' && c.firstSegment !== c.lastSegment && (
+                        <div className="flex items-center gap-1.5 flex-wrap text-[11px] text-zinc-500 dark:text-zinc-400">
+                          <span>Keep:</span>
+                          <button
+                            type="button"
+                            disabled={isCleaningDoubledSerials}
+                            onClick={() => {
+                              setSerialCleanupChoices(prev => ({ ...prev, [c.id]: 'last' }));
+                              if (!c.lastExistsInStock) {
+                                setSelectedDoubledIds(prev => ({ ...prev, [c.id]: true }));
+                              } else {
+                                setSelectedDoubledIds(prev => ({ ...prev, [c.id]: false }));
+                              }
+                            }}
+                            className={`px-1.5 py-0.5 rounded border font-mono transition-colors ${
+                              c.selectedChoice === 'last'
+                                ? 'bg-blue-600 text-white border-blue-600 font-semibold'
+                                : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 border-zinc-300 dark:border-zinc-600 hover:bg-zinc-200 dark:hover:bg-zinc-700'
+                            }`}
+                          >
+                            2nd: {c.lastSegment}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isCleaningDoubledSerials}
+                            onClick={() => {
+                              setSerialCleanupChoices(prev => ({ ...prev, [c.id]: 'first' }));
+                              if (!c.firstExistsInStock) {
+                                setSelectedDoubledIds(prev => ({ ...prev, [c.id]: true }));
+                              } else {
+                                setSelectedDoubledIds(prev => ({ ...prev, [c.id]: false }));
+                              }
+                            }}
+                            className={`px-1.5 py-0.5 rounded border font-mono transition-colors ${
+                              c.selectedChoice === 'first'
+                                ? 'bg-blue-600 text-white border-blue-600 font-semibold'
+                                : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 border-zinc-300 dark:border-zinc-600 hover:bg-zinc-200 dark:hover:bg-zinc-700'
+                            }`}
+                          >
+                            1st: {c.firstSegment}
+                          </button>
+                        </div>
+                      )}
+                      {c.hasCollision && (
+                        <p className="text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                          Skipped automatically: {c.collisionReason}.
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+
+          <div className="flex justify-end gap-2 pt-3 border-t border-zinc-200 dark:border-zinc-700">
+            <button
+              type="button"
+              disabled={isCleaningDoubledSerials}
+              onClick={() => setIsCleanDoubledSerialsModalOpen(false)}
+              className="px-4 py-2 bg-white dark:bg-zinc-700 border border-zinc-300 dark:border-zinc-600 text-zinc-800 dark:text-zinc-200 rounded-md hover:bg-zinc-50 dark:hover:bg-zinc-600 transition-colors text-sm font-medium"
+            >
+              Close
+            </button>
+            {doubledSerialCandidates.some(c => !c.hasCollision) && (
+              <button
+                type="button"
+                disabled={isCleaningDoubledSerials || doubledSerialCandidates.filter(c => selectedDoubledIds[c.id] && !c.hasCollision).length === 0}
+                onClick={handleCleanDoubledSerials}
+                className="px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 transition-colors text-sm font-semibold disabled:bg-blue-400 dark:disabled:bg-blue-800 disabled:cursor-not-allowed flex items-center gap-2"
+              >
+                {isCleaningDoubledSerials && <Spinner className="w-4 h-4" />}
+                <span>
+                  {isCleaningDoubledSerials
+                    ? 'Cleaning...'
+                    : `Clean ${doubledSerialCandidates.filter(c => selectedDoubledIds[c.id] && !c.hasCollision).length} Serial(s)`}
+                </span>
+              </button>
+            )}
+          </div>
+        </div>
+      </Modal>
+
+      <Modal isOpen={isAddTeamModalOpen} onClose={() => setIsAddTeamModalOpen(false)} title="Add New Team / Group">
         <form onSubmit={handleAddTeam} className="space-y-4">
              <div>
                 <label htmlFor="team-name" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300">Name</label>
                 <input id="team-name" type="text" required value={newTeamInfo.name} onChange={(e) => setNewTeamInfo(prev => ({...prev, name: e.target.value}))} className={formInputStyle} />
             </div>
              <div>
-                <label htmlFor="team-type" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300">Type</label>
+                <div className="flex items-center justify-between mb-1">
+                    <label htmlFor="team-type" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300">Type</label>
+                    <div className="flex items-center gap-3">
+                        <button
+                            type="button"
+                            onClick={() => { setNewTeamTypeName(''); setIsAddTeamTypeModalOpen(true); }}
+                            className="text-xs text-blue-600 dark:text-blue-400 hover:underline flex items-center gap-0.5 font-medium"
+                        >
+                            <AddIcon className="w-3 h-3" />
+                            <span>+ New</span>
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => setIsManageTeamTypesModalOpen(true)}
+                            className="text-xs text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 hover:underline font-medium"
+                        >
+                            Manage
+                        </button>
+                    </div>
+                </div>
                 <select id="team-type" value={newTeamInfo.type} onChange={(e) => setNewTeamInfo(prev => ({...prev, type: e.target.value}))} className={formInputStyle}>
-                    <option value={TeamType.TEAM}>Team</option>
-                    <option value={TeamType.SURVEYOR}>Surveyor</option>
+                    {teamTypesLoading ? (
+                        <option>Loading...</option>
+                    ) : (
+                        displayTeamTypes.map(tt => (
+                            <option key={tt.id || tt.name} value={tt.name}>{tt.name}</option>
+                        ))
+                    )}
                 </select>
             </div>
             <div>
@@ -11318,7 +12712,7 @@ const StockManagerApp = ({
         </form>
       </Modal>
 
-       <Modal isOpen={!!editingTeam} onClose={() => setEditingTeam(null)} title="Edit Team/Surveyor">
+       <Modal isOpen={!!editingTeam} onClose={() => setEditingTeam(null)} title="Edit Team / Group">
         {editingTeam && (
             <form onSubmit={handleUpdateTeam} className="space-y-4">
                 <div>
@@ -11326,10 +12720,34 @@ const StockManagerApp = ({
                     <input id="edit-team-name" type="text" required value={editingTeam.name} onChange={(e) => setEditingTeam(prev => ({...prev, name: e.target.value}))} className={formInputStyle} />
                 </div>
                 <div>
-                    <label htmlFor="edit-team-type" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300">Type</label>
+                    <div className="flex items-center justify-between mb-1">
+                        <label htmlFor="edit-team-type" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300">Type</label>
+                        <div className="flex items-center gap-3">
+                            <button
+                                type="button"
+                                onClick={() => { setNewTeamTypeName(''); setIsAddTeamTypeModalOpen(true); }}
+                                className="text-xs text-blue-600 dark:text-blue-400 hover:underline flex items-center gap-0.5 font-medium"
+                            >
+                                <AddIcon className="w-3 h-3" />
+                                <span>+ New</span>
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setIsManageTeamTypesModalOpen(true)}
+                                className="text-xs text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 hover:underline font-medium"
+                            >
+                                Manage
+                            </button>
+                        </div>
+                    </div>
                     <select id="edit-team-type" value={editingTeam.type} onChange={(e) => setEditingTeam(prev => ({...prev, type: e.target.value}))} className={formInputStyle}>
-                        <option value={TeamType.TEAM}>Team</option>
-                        <option value={TeamType.SURVEYOR}>Surveyor</option>
+                        {teamTypesLoading ? (
+                            <option>Loading...</option>
+                        ) : (
+                            displayTeamTypes.map(tt => (
+                                <option key={tt.id || tt.name} value={tt.name}>{tt.name}</option>
+                            ))
+                        )}
                     </select>
                 </div>
                 <div>
@@ -11359,6 +12777,190 @@ const StockManagerApp = ({
                     <button type="submit" className="px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 transition-colors text-sm font-medium">Save Changes</button>
                 </div>
             </form>
+        )}
+      </Modal>
+
+      {/* --- Manage Team Types Modal --- */}
+      <Modal
+        isOpen={isManageTeamTypesModalOpen}
+        onClose={() => setIsManageTeamTypesModalOpen(false)}
+        title="Manage Team Types"
+        maxWidth="max-w-2xl"
+      >
+        <div className="space-y-4">
+          <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">
+              Add, rename, or remove team types used to group teams, contractors, and surveyors.
+            </p>
+            <button
+              type="button"
+              onClick={() => { setNewTeamTypeName(''); setIsAddTeamTypeModalOpen(true); }}
+              className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-md text-xs font-semibold flex items-center gap-1.5 shadow-xs transition-colors shrink-0"
+            >
+              <AddIcon className="w-3.5 h-3.5" />
+              <span>Add Team Type</span>
+            </button>
+          </div>
+
+          {teamTypesUsingFallback && !isTrainingMode && (
+            <div className="p-2.5 rounded-md bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800/60 text-xs text-amber-800 dark:text-amber-300">
+              Using local browser storage for team types until the <code className="font-mono font-semibold">team_types</code> table is added in Supabase.
+            </div>
+          )}
+
+          <div className="relative">
+            <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-zinc-400">
+              <SearchIcon className="w-4 h-4" />
+            </div>
+            <input
+              type="text"
+              placeholder="Search team types..."
+              value={teamTypeSearchTerm}
+              onChange={(e) => setTeamTypeSearchTerm(e.target.value)}
+              className="w-full text-xs pl-9 pr-3 py-2 border border-zinc-300 dark:border-zinc-700 rounded-md bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-1 focus:ring-blue-500"
+            />
+          </div>
+
+          <div className="max-h-[55vh] overflow-y-auto space-y-2 pr-1">
+            {displayTeamTypes
+              .filter(tt => {
+                if (!teamTypeSearchTerm.trim()) return true;
+                return tt.name.toLowerCase().includes(teamTypeSearchTerm.toLowerCase().trim());
+              })
+              .map(tt => {
+                const teamCount = teams.filter(t => (t.type || TeamType.TEAM) === tt.name).length;
+                return (
+                  <div
+                    key={tt.id || tt.name}
+                    className="flex items-center justify-between p-3 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800/80 shadow-xs"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="font-semibold text-sm text-zinc-900 dark:text-zinc-100 truncate">{tt.name}</span>
+                      <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300 shrink-0">
+                        {teamCount} {teamCount === 1 ? 'team' : 'teams'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingTeamType(tt);
+                          setEditTeamTypeName(tt.name);
+                        }}
+                        className="p-1.5 text-zinc-500 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-zinc-100 dark:hover:bg-zinc-700 rounded transition-colors"
+                        title="Rename Team Type"
+                      >
+                        <EditIcon className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteTeamType(tt)}
+                        className="p-1.5 text-zinc-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 rounded transition-colors"
+                        title={teamCount > 0 ? 'Reassign teams before deleting' : 'Delete Team Type'}
+                      >
+                        <TrashIcon className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+          </div>
+
+          <div className="flex justify-end pt-3 border-t border-zinc-200 dark:border-zinc-700">
+            <button
+              type="button"
+              onClick={() => setIsManageTeamTypesModalOpen(false)}
+              className="px-4 py-2 bg-white dark:bg-zinc-700 border border-zinc-300 dark:border-zinc-600 text-zinc-800 dark:text-zinc-200 rounded-md hover:bg-zinc-50 dark:hover:bg-zinc-600 transition-colors text-sm font-medium"
+            >
+              Close
+            </button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* --- Add Team Type Modal --- */}
+      <Modal
+        isOpen={isAddTeamTypeModalOpen}
+        onClose={() => setIsAddTeamTypeModalOpen(false)}
+        title="Add New Team Type"
+      >
+        <form onSubmit={handleAddTeamType} className="space-y-4">
+          <div>
+            <label htmlFor="new-team-type-name" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300">
+              Team Type Name <span className="text-red-500">*</span>
+            </label>
+            <input
+              id="new-team-type-name"
+              type="text"
+              required
+              autoFocus
+              placeholder="e.g. Plumbers, Thames, Office Staff..."
+              value={newTeamTypeName}
+              onChange={(e) => setNewTeamTypeName(e.target.value)}
+              className={formInputStyle}
+            />
+          </div>
+          <div className="flex justify-end space-x-3 pt-4 border-t border-zinc-200 dark:border-zinc-700">
+            <button
+              type="button"
+              onClick={() => setIsAddTeamTypeModalOpen(false)}
+              className="px-4 py-2 bg-white dark:bg-zinc-700 border border-zinc-300 dark:border-zinc-600 text-zinc-800 dark:text-zinc-200 rounded-md hover:bg-zinc-50 dark:hover:bg-zinc-600 transition-colors text-sm font-medium"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={isSubmitting || !newTeamTypeName.trim()}
+              className="px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 transition-colors text-sm font-semibold disabled:opacity-50"
+            >
+              {isSubmitting ? 'Adding...' : 'Add Team Type'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* --- Edit Team Type Modal --- */}
+      <Modal
+        isOpen={!!editingTeamType}
+        onClose={() => setEditingTeamType(null)}
+        title={`Edit Team Type: ${editingTeamType?.name}`}
+      >
+        {editingTeamType && (
+          <form onSubmit={handleUpdateTeamType} className="space-y-4">
+            <div>
+              <label htmlFor="edit-team-type-name" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300">
+                Team Type Name <span className="text-red-500">*</span>
+              </label>
+              <input
+                id="edit-team-type-name"
+                type="text"
+                required
+                autoFocus
+                value={editTeamTypeName}
+                onChange={(e) => setEditTeamTypeName(e.target.value)}
+                className={formInputStyle}
+              />
+              <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
+                Renaming this team type will automatically update all associated teams.
+              </p>
+            </div>
+            <div className="flex justify-end space-x-3 pt-4 border-t border-zinc-200 dark:border-zinc-700">
+              <button
+                type="button"
+                onClick={() => setEditingTeamType(null)}
+                className="px-4 py-2 bg-white dark:bg-zinc-700 border border-zinc-300 dark:border-zinc-600 text-zinc-800 dark:text-zinc-200 rounded-md hover:bg-zinc-50 dark:hover:bg-zinc-600 transition-colors text-sm font-medium"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={isSubmitting || !editTeamTypeName.trim()}
+                className="px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 transition-colors text-sm font-semibold disabled:opacity-50"
+              >
+                {isSubmitting ? 'Saving...' : 'Save Changes'}
+              </button>
+            </div>
+          </form>
         )}
       </Modal>
 
@@ -13194,12 +14796,15 @@ const StockManagerApp = ({
         onClose={() => {
           setIsTransferLocationModalOpen(false);
           setTransferLocationData({ itemName: '', fromLocation: '', toLocation: '', quantity: 1, specificItem: null });
+          setTransferLocationRange({ firstSerial: '', lastSerial: '', quantityCount: '' });
+          setIsTransferRangePreviewExpanded(false);
+          setTransferRangeScanTarget(null);
           setTransferSearchQuery('');
           setTransferSearchError(null);
           setIsTransferScanning(false);
         }}
         title="Transfer Stock Between Locations"
-        maxWidth="max-w-lg"
+        maxWidth="max-w-xl"
       >
         <form onSubmit={handleConfirmLocationTransfer} className="space-y-4">
           <div className="p-3 bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 rounded-lg text-xs text-blue-900 dark:text-blue-200 flex items-start gap-2.5">
@@ -13287,13 +14892,28 @@ const StockManagerApp = ({
                   Choose Different Item
                 </button>
               </div>
-              <div className="flex items-center gap-2 flex-wrap text-xs">
-                <span className="font-mono bg-white dark:bg-zinc-900 px-2 py-0.5 rounded border border-zinc-200 dark:border-zinc-700 text-zinc-800 dark:text-zinc-200">
-                  Serial: <strong>{transferLocationData.specificItem.barcode}</strong>
-                </span>
-                <span className="px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-900/40 text-blue-800 dark:text-blue-300 font-medium">
-                  Current Storehouse: {transferLocationData.specificItem.location}
-                </span>
+              <div className="flex items-center justify-between gap-2 flex-wrap text-xs">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="font-mono bg-white dark:bg-zinc-900 px-2 py-0.5 rounded border border-zinc-200 dark:border-zinc-700 text-zinc-800 dark:text-zinc-200">
+                    Serial: <strong>{transferLocationData.specificItem.barcode}</strong>
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-900/40 text-blue-800 dark:text-blue-300 font-medium">
+                    Current Storehouse: {transferLocationData.specificItem.location}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const startBarcode = transferLocationData.specificItem?.barcode || '';
+                    setTransferLocationData(prev => ({ ...prev, specificItem: null }));
+                    setTransferLocationMode('quantity_range');
+                    setTransferLocationRange({ firstSerial: startBarcode, lastSerial: '', quantityCount: '' });
+                    setIsTransferRangePreviewExpanded(false);
+                  }}
+                  className="px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded text-xs font-semibold transition-colors shadow-2xs"
+                >
+                  Move Range / Pallet Qty from This Serial
+                </button>
               </div>
             </div>
           ) : (
@@ -13314,6 +14934,15 @@ const StockManagerApp = ({
                     ? transferLocationData.fromLocation 
                     : (availableUnits[0]?.location || displayLocations[0]);
                   const newToLoc = displayLocations.find(l => l !== newFromLoc) || displayLocations[0];
+                  const nextType = itemTypes.find(it => it.name === newName);
+                  const nextIsUnique = Boolean(
+                    nextType?.is_unique ||
+                    (nextType?.category || '').toLowerCase() === 'meters' ||
+                    nextType?.category === StockCategory.METERS
+                  );
+                  setTransferLocationMode(nextIsUnique ? 'range' : 'quantity');
+                  setTransferLocationRange({ firstSerial: '', lastSerial: '', quantityCount: '' });
+                  setIsTransferRangePreviewExpanded(false);
                   setTransferLocationData(prev => ({
                     ...prev,
                     itemName: newName,
@@ -13401,50 +15030,343 @@ const StockManagerApp = ({
             </div>
           </div>
 
-          {!transferLocationData.specificItem && (
-            <div>
-              {(() => {
-                const availableCount = stock.filter(s => 
-                  s.name === transferLocationData.itemName && 
-                  s.location === transferLocationData.fromLocation && 
-                  s.assigned_to === Team.UNASSIGNED
-                ).length;
-                return (
-                  <div>
-                    <div className="flex justify-between items-center mb-1">
-                      <label htmlFor="transfer-quantity" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300">
-                        Quantity to Transfer
-                      </label>
-                      <span className="text-xs text-zinc-500 dark:text-zinc-400">
-                        Available at {transferLocationData.fromLocation || 'storehouse'}: <strong>{availableCount}</strong>
+          {!transferLocationData.specificItem && (() => {
+            const availableCount = stock.filter(s => 
+              s.name === transferLocationData.itemName && 
+              s.location === transferLocationData.fromLocation && 
+              s.assigned_to === Team.UNASSIGNED
+            ).length;
+
+            if (isSelectedTransferItemUnique) {
+              return (
+                <div className="space-y-3 pt-2 border-t border-zinc-200 dark:border-zinc-700">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <span className="text-sm font-semibold text-zinc-800 dark:text-zinc-200">
+                        Selection Mode
+                      </span>
+                      <span className="ml-2 text-xs text-zinc-500 dark:text-zinc-400">
+                        ({availableCount} available at {transferLocationData.fromLocation || 'storehouse'})
                       </span>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <input
-                        id="transfer-quantity"
-                        type="number"
-                        min="1"
-                        max={availableCount > 0 ? availableCount : 1}
-                        value={transferLocationData.quantity}
-                        onChange={(e) => setTransferLocationData(prev => ({ ...prev, quantity: Math.max(1, parseInt(e.target.value, 10) || 1) }))}
-                        className={formInputStyle + " text-sm py-2"}
-                        required
-                      />
-                      {availableCount > 1 && (
-                        <button
-                          type="button"
-                          onClick={() => setTransferLocationData(prev => ({ ...prev, quantity: availableCount }))}
-                          className="px-2.5 py-2 bg-zinc-100 hover:bg-zinc-200 dark:bg-zinc-700 dark:hover:bg-zinc-600 text-xs font-semibold text-zinc-700 dark:text-zinc-200 rounded whitespace-nowrap transition-colors"
-                        >
-                          All ({availableCount})
-                        </button>
-                      )}
+                    <div className="flex items-center bg-zinc-100 dark:bg-zinc-800 p-0.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => setTransferLocationMode('range')}
+                        className={`px-2.5 py-1 rounded font-semibold transition-colors ${
+                          transferLocationMode === 'range'
+                            ? 'bg-white dark:bg-zinc-700 text-blue-600 dark:text-blue-400 shadow-2xs'
+                            : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
+                        }`}
+                      >
+                        Serial Range
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setTransferLocationMode('quantity_range')}
+                        className={`px-2.5 py-1 rounded font-semibold transition-colors ${
+                          transferLocationMode === 'quantity_range'
+                            ? 'bg-white dark:bg-zinc-700 text-blue-600 dark:text-blue-400 shadow-2xs'
+                            : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
+                        }`}
+                      >
+                        Start + Qty
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setTransferLocationMode('quantity')}
+                        className={`px-2.5 py-1 rounded font-semibold transition-colors ${
+                          transferLocationMode === 'quantity'
+                            ? 'bg-white dark:bg-zinc-700 text-blue-600 dark:text-blue-400 shadow-2xs'
+                            : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
+                        }`}
+                      >
+                        Any Qty
+                      </button>
                     </div>
                   </div>
-                );
-              })()}
-            </div>
-          )}
+
+                  {transferLocationMode === 'quantity' ? (
+                    <div>
+                      <div className="flex justify-between items-center mb-1">
+                        <label htmlFor="transfer-quantity" className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                          Quantity to Transfer (oldest/first {transferLocationData.quantity} units at {transferLocationData.fromLocation})
+                        </label>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <input
+                          id="transfer-quantity"
+                          type="number"
+                          min="1"
+                          max={availableCount > 0 ? availableCount : 1}
+                          value={transferLocationData.quantity}
+                          onChange={(e) => setTransferLocationData(prev => ({ ...prev, quantity: Math.max(1, parseInt(e.target.value, 10) || 1) }))}
+                          className={formInputStyle + " text-sm py-2 mt-0"}
+                          required
+                        />
+                        {availableCount > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => setTransferLocationData(prev => ({ ...prev, quantity: availableCount }))}
+                            className="px-2.5 py-2 bg-zinc-100 hover:bg-zinc-200 dark:bg-zinc-700 dark:hover:bg-zinc-600 text-xs font-semibold text-zinc-700 dark:text-zinc-200 rounded whitespace-nowrap transition-colors"
+                          >
+                            All ({availableCount})
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label htmlFor="transfer-range-first" className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+                            First Serial Number
+                          </label>
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              id="transfer-range-first"
+                              value={transferLocationRange.firstSerial}
+                              onChange={(e) => {
+                                const start = e.target.value;
+                                setTransferLocationRange(prev => {
+                                  const updated = { ...prev, firstSerial: start };
+                                  if (transferLocationMode === 'quantity_range' && prev.quantityCount) {
+                                    updated.lastSerial = calculateReturnEndSerial(start, prev.quantityCount);
+                                  } else if (transferLocationMode === 'range' && prev.lastSerial) {
+                                    updated.quantityCount = calculateReturnRangeQuantity(start, prev.lastSerial);
+                                  }
+                                  return updated;
+                                });
+                              }}
+                              placeholder="e.g. H25YU360001"
+                              className={`${formInputStyle} font-mono text-sm mt-0`}
+                              required
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setTransferRangeScanTarget('first')}
+                              className="p-2 bg-zinc-100 hover:bg-zinc-200 dark:bg-zinc-700 dark:hover:bg-zinc-600 text-zinc-700 dark:text-zinc-200 rounded-md border border-zinc-300 dark:border-zinc-600 transition-colors shrink-0"
+                              title="Scan First Serial Number"
+                            >
+                              <ScanIcon className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                            </button>
+                          </div>
+                        </div>
+
+                        {transferLocationMode === 'range' ? (
+                          <div>
+                            <label htmlFor="transfer-range-last" className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+                              Last Serial Number
+                            </label>
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="text"
+                                id="transfer-range-last"
+                                value={transferLocationRange.lastSerial}
+                                onChange={(e) => {
+                                  const end = e.target.value;
+                                  setTransferLocationRange(prev => ({
+                                    ...prev,
+                                    lastSerial: end,
+                                    quantityCount: calculateReturnRangeQuantity(prev.firstSerial, end),
+                                  }));
+                                }}
+                                placeholder="e.g. H25YU360100"
+                                className={`${formInputStyle} font-mono text-sm mt-0`}
+                                required
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setTransferRangeScanTarget('last')}
+                                className="p-2 bg-zinc-100 hover:bg-zinc-200 dark:bg-zinc-700 dark:hover:bg-zinc-600 text-zinc-700 dark:text-zinc-200 rounded-md border border-zinc-300 dark:border-zinc-600 transition-colors shrink-0"
+                                title="Scan Last Serial Number"
+                              >
+                                <ScanIcon className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div>
+                            <label htmlFor="transfer-range-qty" className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+                              Pallet / Box Quantity
+                            </label>
+                            <input
+                              type="number"
+                              id="transfer-range-qty"
+                              min="1"
+                              max="2000"
+                              value={transferLocationRange.quantityCount}
+                              onChange={(e) => {
+                                const qty = e.target.value;
+                                setTransferLocationRange(prev => ({
+                                  ...prev,
+                                  quantityCount: qty,
+                                  lastSerial: calculateReturnEndSerial(prev.firstSerial, qty),
+                                }));
+                              }}
+                              placeholder="e.g. 50 or 100"
+                              className={`${formInputStyle} font-mono text-sm mt-0`}
+                              required
+                            />
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-[11px] text-zinc-500 dark:text-zinc-400 font-medium">Quick Pallet / Box Size:</span>
+                        {[10, 20, 25, 50, 100, 200].map(qty => (
+                          <button
+                            key={qty}
+                            type="button"
+                            onClick={() => {
+                              setTransferLocationMode('quantity_range');
+                              setTransferLocationRange(prev => ({
+                                ...prev,
+                                quantityCount: String(qty),
+                                lastSerial: calculateReturnEndSerial(prev.firstSerial, qty),
+                              }));
+                            }}
+                            className="px-2 py-0.5 text-xs font-semibold rounded bg-zinc-100 hover:bg-zinc-200 dark:bg-zinc-700 dark:hover:bg-zinc-600 text-zinc-700 dark:text-zinc-200 transition-colors"
+                          >
+                            +{qty}
+                          </button>
+                        ))}
+                      </div>
+
+                      {transferRangeProcessingResult.error ? (
+                        <div className="p-2.5 bg-red-50 dark:bg-red-900/20 text-red-700 dark:text-red-300 rounded-lg text-xs border border-red-200 dark:border-red-800">
+                          {transferRangeProcessingResult.error}
+                        </div>
+                      ) : transferRangeProcessingResult.serials.length > 0 && (
+                        <div className="p-3 bg-zinc-50 dark:bg-zinc-800/70 rounded-lg border border-zinc-200 dark:border-zinc-700 space-y-2 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                              <span className="font-semibold text-zinc-800 dark:text-zinc-100 font-mono">
+                                {transferRangeProcessingResult.serials[0]} &rarr; {transferRangeProcessingResult.serials[transferRangeProcessingResult.serials.length - 1]}
+                              </span>
+                              <span className="ml-2 text-zinc-500 dark:text-zinc-400">
+                                ({transferRangeProcessingResult.serials.length} serial{transferRangeProcessingResult.serials.length !== 1 ? 's' : ''})
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setIsTransferRangePreviewExpanded(prev => !prev)}
+                              className="text-blue-600 dark:text-blue-400 hover:underline font-medium"
+                            >
+                              {isTransferRangePreviewExpanded ? 'Hide serials' : 'Preview serials'}
+                            </button>
+                          </div>
+
+                          <div className="flex flex-wrap gap-1.5">
+                            <span className={`px-2 py-0.5 rounded font-semibold ${
+                              transferRangeProcessingResult.readyToTransfer.length > 0
+                                ? 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-300'
+                                : 'bg-zinc-200 dark:bg-zinc-700 text-zinc-600 dark:text-zinc-300'
+                            }`}>
+                              {transferRangeProcessingResult.readyToTransfer.length} Ready at {transferLocationData.fromLocation}
+                            </span>
+                            {transferRangeProcessingResult.otherLocationItems.length > 0 && (
+                              <span className="px-2 py-0.5 rounded font-semibold bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300">
+                                {transferRangeProcessingResult.otherLocationItems.length} At Other Storehouse
+                              </span>
+                            )}
+                            {transferRangeProcessingResult.assignedItems.length > 0 && (
+                              <span className="px-2 py-0.5 rounded font-semibold bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300">
+                                {transferRangeProcessingResult.assignedItems.length} Assigned to Teams
+                              </span>
+                            )}
+                            {transferRangeProcessingResult.wrongItemItems.length > 0 && (
+                              <span className="px-2 py-0.5 rounded font-semibold bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300">
+                                {transferRangeProcessingResult.wrongItemItems.length} Different Item Type
+                              </span>
+                            )}
+                            {transferRangeProcessingResult.notFoundSerials.length > 0 && (
+                              <span className="px-2 py-0.5 rounded font-semibold bg-red-100 dark:bg-red-900/40 text-red-700 dark:text-red-300">
+                                {transferRangeProcessingResult.notFoundSerials.length} Not Found
+                              </span>
+                            )}
+                          </div>
+
+                          {isTransferRangePreviewExpanded && (
+                            <div className="max-h-36 overflow-y-auto divide-y divide-zinc-200 dark:divide-zinc-700 border border-zinc-200 dark:border-zinc-700 rounded bg-white dark:bg-zinc-900/60 px-2.5 py-1">
+                              {transferRangeProcessingResult.entries.slice(0, 100).map((entry) => (
+                                <div key={entry.serial} className="py-1 flex items-center justify-between gap-2">
+                                  <span className="font-mono text-zinc-800 dark:text-zinc-200 truncate">{entry.serial}</span>
+                                  {entry.status === 'ready' && (
+                                    <span className="text-emerald-700 dark:text-emerald-400 font-medium shrink-0">
+                                      Ready ({entry.item?.location})
+                                    </span>
+                                  )}
+                                  {entry.status === 'other_location' && (
+                                    <span className="text-amber-600 dark:text-amber-400 shrink-0">
+                                      At {entry.item?.location}
+                                    </span>
+                                  )}
+                                  {entry.status === 'assigned' && (
+                                    <span className="text-amber-600 dark:text-amber-400 shrink-0">
+                                      Assigned ({entry.item?.assigned_to})
+                                    </span>
+                                  )}
+                                  {entry.status === 'wrong_item' && (
+                                    <span className="text-amber-600 dark:text-amber-400 shrink-0">
+                                      Other item ({entry.item?.name})
+                                    </span>
+                                  )}
+                                  {entry.status === 'not_found' && (
+                                    <span className="text-red-600 dark:text-red-400 shrink-0">Not found</span>
+                                  )}
+                                </div>
+                              ))}
+                              {transferRangeProcessingResult.entries.length > 100 && (
+                                <div className="py-1 text-center text-zinc-400">
+                                  Showing first 100 of {transferRangeProcessingResult.entries.length} serials...
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              );
+            }
+
+            return (
+              <div>
+                <div className="flex justify-between items-center mb-1">
+                  <label htmlFor="transfer-quantity" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300">
+                    Quantity to Transfer
+                  </label>
+                  <span className="text-xs text-zinc-500 dark:text-zinc-400">
+                    Available at {transferLocationData.fromLocation || 'storehouse'}: <strong>{availableCount}</strong>
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    id="transfer-quantity"
+                    type="number"
+                    min="1"
+                    max={availableCount > 0 ? availableCount : 1}
+                    value={transferLocationData.quantity}
+                    onChange={(e) => setTransferLocationData(prev => ({ ...prev, quantity: Math.max(1, parseInt(e.target.value, 10) || 1) }))}
+                    className={formInputStyle + " text-sm py-2"}
+                    required
+                  />
+                  {availableCount > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => setTransferLocationData(prev => ({ ...prev, quantity: availableCount }))}
+                      className="px-2.5 py-2 bg-zinc-100 hover:bg-zinc-200 dark:bg-zinc-700 dark:hover:bg-zinc-600 text-xs font-semibold text-zinc-700 dark:text-zinc-200 rounded whitespace-nowrap transition-colors"
+                    >
+                      All ({availableCount})
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
 
           <div className="flex justify-end gap-2 pt-4 border-t border-zinc-200 dark:border-zinc-700">
             <button
@@ -13452,6 +15374,9 @@ const StockManagerApp = ({
               onClick={() => {
                 setIsTransferLocationModalOpen(false);
                 setTransferLocationData({ itemName: '', fromLocation: '', toLocation: '', quantity: 1, specificItem: null });
+                setTransferLocationRange({ firstSerial: '', lastSerial: '', quantityCount: '' });
+                setIsTransferRangePreviewExpanded(false);
+                setTransferRangeScanTarget(null);
                 setTransferSearchQuery('');
                 setTransferSearchError(null);
                 setIsTransferScanning(false);
@@ -13462,12 +15387,25 @@ const StockManagerApp = ({
             </button>
             <button
               type="submit"
-              disabled={isTransferringLocation || !transferLocationData.toLocation || transferLocationData.fromLocation === transferLocationData.toLocation || !transferLocationData.itemName}
+              disabled={
+                isTransferringLocation ||
+                !transferLocationData.toLocation ||
+                transferLocationData.fromLocation === transferLocationData.toLocation ||
+                !transferLocationData.itemName ||
+                (!transferLocationData.specificItem &&
+                  isSelectedTransferItemUnique &&
+                  transferLocationMode !== 'quantity' &&
+                  (!!transferRangeProcessingResult.error || transferRangeProcessingResult.readyToTransfer.length === 0))
+              }
               className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-md text-sm font-semibold transition-colors flex items-center gap-1.5 shadow-xs disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {isTransferringLocation && <Spinner className="w-4 h-4 mr-1" />}
               <TransferIcon className="w-4 h-4" />
-              <span>Confirm Location Transfer</span>
+              <span>
+                {!transferLocationData.specificItem && isSelectedTransferItemUnique && transferLocationMode !== 'quantity' && transferRangeProcessingResult.readyToTransfer.length > 0
+                  ? `Confirm Transfer (${transferRangeProcessingResult.readyToTransfer.length})`
+                  : 'Confirm Location Transfer'}
+              </span>
             </button>
           </div>
         </form>
@@ -13494,6 +15432,65 @@ const StockManagerApp = ({
               setIsTransferScanning(false);
             }}
             onCancel={() => setIsTransferScanning(false)}
+          />
+        )
+      )}
+
+      {/* --- In-Location-Transfer Range Scanner Overlay --- */}
+      {transferRangeScanTarget && (
+        scannerPreference === 'camera' ? (
+          <Scanner
+            onScanSuccess={(code) => {
+              const cleaned = String(code || '').trim();
+              setTransferLocationRange(prev => {
+                if (transferRangeScanTarget === 'first') {
+                  const updated = { ...prev, firstSerial: cleaned };
+                  if (transferLocationMode === 'quantity_range' && prev.quantityCount) {
+                    updated.lastSerial = calculateReturnEndSerial(cleaned, prev.quantityCount);
+                  } else if (prev.lastSerial) {
+                    updated.quantityCount = calculateReturnRangeQuantity(cleaned, prev.lastSerial);
+                  }
+                  return updated;
+                }
+                return {
+                  ...prev,
+                  lastSerial: cleaned,
+                  quantityCount: calculateReturnRangeQuantity(prev.firstSerial, cleaned),
+                };
+              });
+              playBeep('success');
+              setTransferRangeScanTarget(null);
+            }}
+            onScanError={(err) => {
+              setTransferSearchError(err);
+              setTransferRangeScanTarget(null);
+            }}
+            onCancel={() => setTransferRangeScanTarget(null)}
+          />
+        ) : (
+          <ExternalScannerPage
+            onScanSuccess={(code) => {
+              const cleaned = String(code || '').trim();
+              setTransferLocationRange(prev => {
+                if (transferRangeScanTarget === 'first') {
+                  const updated = { ...prev, firstSerial: cleaned };
+                  if (transferLocationMode === 'quantity_range' && prev.quantityCount) {
+                    updated.lastSerial = calculateReturnEndSerial(cleaned, prev.quantityCount);
+                  } else if (prev.lastSerial) {
+                    updated.quantityCount = calculateReturnRangeQuantity(cleaned, prev.lastSerial);
+                  }
+                  return updated;
+                }
+                return {
+                  ...prev,
+                  lastSerial: cleaned,
+                  quantityCount: calculateReturnRangeQuantity(prev.firstSerial, cleaned),
+                };
+              });
+              playBeep('success');
+              setTransferRangeScanTarget(null);
+            }}
+            onCancel={() => setTransferRangeScanTarget(null)}
           />
         )
       )}
@@ -13726,13 +15723,19 @@ const StockManagerApp = ({
                 required
               >
                 <option value="" disabled>Select receiving team / surveyor...</option>
-                {teams
-                  .filter(t => t.name !== transferTeamData.fromTeam)
-                  .map(team => (
-                    <option key={team.id} value={team.name}>
-                      {team.name} ({team.type || 'Team'}) {team.barcode ? `[${team.barcode}]` : ''}
-                    </option>
-                  ))}
+                {Object.entries(groupedTeams).map(([type, teamsOfType]) => {
+                  const availableTeams = teamsOfType.filter(t => t.name !== transferTeamData.fromTeam);
+                  if (availableTeams.length === 0) return null;
+                  return (
+                    <optgroup key={type} label={formatTeamTypeGroupLabel(type)}>
+                      {availableTeams.map(team => (
+                        <option key={team.id} value={team.name}>
+                          {team.name} {team.barcode ? `[${team.barcode}]` : ''}
+                        </option>
+                      ))}
+                    </optgroup>
+                  );
+                })}
               </select>
             </div>
           </div>

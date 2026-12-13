@@ -12,6 +12,14 @@ export const Team = {
 export const TeamType = {
   SURVEYOR: 'Surveyor',
   TEAM: 'Team',
+  PLUMBERS: 'Plumbers',
+  M_GROUP: 'M Group',
+  KIER_CLANCY: 'Kier/ Clancy',
+  PRIVATE_SIDE: 'Private Side',
+  GV_GALLAGHERS_CELTIC_SURVEYS: 'G&V Gallaghers/ Celtic Surveys',
+  THAMES: 'Thames',
+  OFFICE_STAFF: 'Office Staff',
+  SOUTHEAST_WATER: 'Southeast Water',
 };
 
 export const View = {

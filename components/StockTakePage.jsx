@@ -5,6 +5,7 @@ import Modal from './Modal';
 import { PlusCircleIcon, ClipboardCheckIcon, ArchiveIcon, ChartBarIcon, TrashIcon, BuildingStoreIcon, ChevronDownIcon, TagIcon, BarcodeIcon, SearchIcon, CheckCircleIcon, BoxIcon, AlertTriangleIcon } from './Icons';
 import { trainingManager } from '../lib/trainingEnvironment';
 import { Team, Location } from '../types';
+import { detectConcatenatedBarcode, normalizeBarcodeInput } from '../lib/barcodeUtils';
 
 // --- Helper functions for serial number range expansion in Stock Take ---
 const parseSerial = (serial) => {
@@ -29,8 +30,16 @@ const parseSerial = (serial) => {
 };
 
 const expandRange = (start, end) => {
-    const startParts = parseSerial(start);
-    const endParts = parseSerial(end);
+    const startCheck = detectConcatenatedBarcode(start);
+    const endCheck = detectConcatenatedBarcode(end);
+    if (startCheck.kind === 'concatenated_batch' || endCheck.kind === 'concatenated_batch') {
+        return { error: "Serial appears to contain joined serial numbers (e.g. two serials scanned together). Please enter a single serial number." };
+    }
+    const cleanStart = startCheck.isDoubled ? startCheck.normalized : String(start ?? '').trim();
+    const cleanEnd = endCheck.isDoubled ? endCheck.normalized : String(end ?? '').trim();
+
+    const startParts = parseSerial(cleanStart);
+    const endParts = parseSerial(cleanEnd);
 
     if (!startParts || !endParts) {
         return { error: "Invalid format. Serials must contain a number part for range expansion." };
@@ -63,9 +72,12 @@ const expandRange = (start, end) => {
 
 const calculateEndSerial = (start, count) => {
     if (!start) return '';
+    const check = detectConcatenatedBarcode(start);
+    if (check.kind === 'concatenated_batch') return '';
+    const cleanStart = check.isDoubled ? check.normalized : String(start).trim();
     const numCount = parseInt(count, 10);
     if (isNaN(numCount) || numCount < 1) return '';
-    const parts = parseSerial(start.trim());
+    const parts = parseSerial(cleanStart);
     if (!parts) return '';
     const startNum = parseInt(parts.numStr, 10);
     const endNum = startNum + numCount - 1;
@@ -1277,7 +1289,16 @@ const StockTakePage = ({
 
     const handleScan = async (barcode) => {
         if (!barcode || !activeStockTakeRef.current) return;
-        const rawBarcode = String(barcode).trim();
+        const scanCheck = detectConcatenatedBarcode(barcode);
+        if (scanCheck.kind === 'concatenated_batch') {
+            setLastScanned({
+                success: false,
+                message: `Joined barcode scan blocked (${scanCheck.segments.join(' + ')}). Please scan one barcode at a time.`
+            });
+            return;
+        }
+        const rawBarcode = scanCheck.normalized || normalizeBarcodeInput(barcode);
+        if (!rawBarcode) return;
         const lowerScan = rawBarcode.toLowerCase();
         
         if (isTrainingMode) {
@@ -2386,7 +2407,16 @@ const StockTakePage = ({
                         return;
                     }
                     if (isRangeCountModalOpenRef.current) {
-                        const scannedCode = barcodeBuffer.trim();
+                        const scanCheck = detectConcatenatedBarcode(barcodeBuffer);
+                        if (scanCheck.kind === 'concatenated_batch') {
+                            setLastScanned({
+                                success: false,
+                                message: `Joined barcode scan blocked (${scanCheck.segments.join(' + ')}). Please scan one serial at a time.`
+                            });
+                            barcodeBuffer = '';
+                            return;
+                        }
+                        const scannedCode = scanCheck.normalized;
                         if (!rangeCountDetailsRef.current?.selectedItemType) {
                             setRangeItemSearchQuery(scannedCode);
                             const resolved = resolveUniqueItemTypeRef.current(scannedCode);
@@ -2420,11 +2450,10 @@ const StockTakePage = ({
                 barcodeBuffer += e.key;
             }
             
-            // If 500ms passes without a keystroke, clear the buffer
-            // This allows slower Bluetooth scanners to work without clearing mid-scan
+            // Clear stale buffer after 250ms of inactivity so rapid back-to-back scans without Enter cannot concatenate
             timeoutId = setTimeout(() => {
                 barcodeBuffer = '';
-            }, 500);
+            }, 250);
         };
 
         window.addEventListener('keydown', handleKeyDown);
@@ -4213,7 +4242,8 @@ const StockTakePage = ({
                                     id="range-first-serial"
                                     value={rangeCountDetails.firstSerial}
                                     onChange={(e) => {
-                                        const start = e.target.value;
+                                        const check = detectConcatenatedBarcode(e.target.value);
+                                        const start = check.isDoubled ? check.normalized : e.target.value;
                                         setRangeCountDetails(prev => {
                                             const updated = { ...prev, firstSerial: start };
                                             if (rangeInputMode === 'quantity' && prev.quantityCount) {
@@ -4240,7 +4270,8 @@ const StockTakePage = ({
                                         id="range-last-serial"
                                         value={rangeCountDetails.lastSerial}
                                         onChange={(e) => {
-                                            const end = e.target.value;
+                                            const check = detectConcatenatedBarcode(e.target.value);
+                                            const end = check.isDoubled ? check.normalized : e.target.value;
                                             setRangeCountDetails(prev => ({
                                                 ...prev,
                                                 lastSerial: end,
