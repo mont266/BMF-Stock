@@ -9,7 +9,7 @@ const sanitizeAndValidateBarcode = (rawBarcode) => {
     const check = detectConcatenatedBarcode(rawBarcode);
     if (check.kind === 'concatenated_batch') {
         throw new Error(
-            `Joined serial numbers detected ("${check.original}" looks like ${check.segments.join(' + ')}). Please enter a single serial number per item.`
+            `Joined Serial / Barcode detected ("${check.original}" looks like ${check.segments.join(' + ')}). Please enter a single Serial / Barcode per item.`
         );
     }
     return check.isDoubled ? check.normalized : String(rawBarcode ?? '').trim();
@@ -114,6 +114,7 @@ export const useStock = (isTrainingMode = false) => {
                     .select('*')
                     
                     .order('created_at', { ascending: false })
+                    .order('id', { ascending: true })
                     .range(i * pageSize, (i + 1) * pageSize - 1)
             );
         }

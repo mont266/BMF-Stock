@@ -7,6 +7,24 @@ import { trainingManager } from '../lib/trainingEnvironment';
 import { Team, Location } from '../types';
 import { detectConcatenatedBarcode, normalizeBarcodeInput } from '../lib/barcodeUtils';
 
+const SUPABASE_PAGE_SIZE = 1000;
+const SUPABASE_IN_CHUNK_SIZE = 150;
+const SUPABASE_INSERT_CHUNK_SIZE = 500;
+
+const fetchAllRows = async (buildQuery) => {
+    const allRows = [];
+    let from = 0;
+    while (true) {
+        const { data, error } = await buildQuery().range(from, from + SUPABASE_PAGE_SIZE - 1);
+        if (error) throw error;
+        if (!data || data.length === 0) break;
+        allRows.push(...data);
+        if (data.length < SUPABASE_PAGE_SIZE) break;
+        from += SUPABASE_PAGE_SIZE;
+    }
+    return allRows;
+};
+
 // --- Helper functions for serial number range expansion in Stock Take ---
 const parseSerial = (serial) => {
     let lastDigitIndex = -1;
@@ -168,6 +186,18 @@ const StockTakePage = ({
     const [rangeItemSearchQuery, setRangeItemSearchQuery] = useState('');
     const [rangeLiveDbStockMap, setRangeLiveDbStockMap] = useState(new Map());
 
+    // --- Unrecognised / New Serial Registration State ---
+    const [isNewSerialModalOpen, setIsNewSerialModalOpen] = useState(false);
+    const [newSerialInput, setNewSerialInput] = useState('');
+    const [newSerialSelectedType, setNewSerialSelectedType] = useState('');
+    const [newSerialSelectedPartNumber, setNewSerialSelectedPartNumber] = useState('');
+    const [newSerialSearchQuery, setNewSerialSearchQuery] = useState('');
+    const [newSerialRememberProduct, setNewSerialRememberProduct] = useState(true);
+    const [newSerialSubmitting, setNewSerialSubmitting] = useState(false);
+    const [newSerialError, setNewSerialError] = useState('');
+    const [newSerialProductLock, setNewSerialProductLock] = useState(null); // { itemTypeName, partNumber }
+    const [manualScanInput, setManualScanInput] = useState('');
+
     const playBeep = useCallback((type = 'success') => {
         try {
             const AudioContextClass = window.AudioContext || window.webkitAudioContext;
@@ -210,6 +240,8 @@ const StockTakePage = ({
     const scanModeRef = useRef(scanMode);
     const isRangeCountModalOpenRef = useRef(isRangeCountModalOpen);
     const isQuantityModalOpenRef = useRef(isQuantityModalOpen);
+    const isNewSerialModalOpenRef = useRef(isNewSerialModalOpen);
+    const newSerialProductLockRef = useRef(newSerialProductLock);
     const rangeCountDetailsRef = useRef(rangeCountDetails);
     const rangeInputModeRef = useRef(rangeInputMode);
     
@@ -219,9 +251,11 @@ const StockTakePage = ({
         scanModeRef.current = scanMode;
         isRangeCountModalOpenRef.current = isRangeCountModalOpen;
         isQuantityModalOpenRef.current = isQuantityModalOpen;
+        isNewSerialModalOpenRef.current = isNewSerialModalOpen;
+        newSerialProductLockRef.current = newSerialProductLock;
         rangeCountDetailsRef.current = rangeCountDetails;
         rangeInputModeRef.current = rangeInputMode;
-    }, [stockTakeItems, activeStockTake, scanMode, isRangeCountModalOpen, isQuantityModalOpen, rangeCountDetails, rangeInputMode]);
+    }, [stockTakeItems, activeStockTake, scanMode, isRangeCountModalOpen, isQuantityModalOpen, isNewSerialModalOpen, newSerialProductLock, rangeCountDetails, rangeInputMode]);
 
     const openInitiateStockTakeModal = useCallback(() => {
         setStockTakeLocation('');
@@ -382,33 +416,37 @@ const StockTakePage = ({
                 console.error(error);
             } else if (data) {
                 setActiveStockTake(data);
-                const { data: items, error: itemsError } = await supabase
-                    .from('stock_take_items')
-                    .select('*, stock_items(id, name, barcode, purchase_price, description, location, assigned_to, created_at)')
-                    .eq('stock_take_id', data.id);
-                if (!itemsError && items) {
-                    const takeCreatedAt = data.created_at ? new Date(data.created_at).getTime() : 0;
-                    const itemsToFixInDb = [];
-                    const normalizedItems = items.map(item => {
-                        const itemCreatedAt = item.stock_items?.created_at ? new Date(item.stock_items.created_at).getTime() : 0;
-                        const wasCreatedDuringTake = itemCreatedAt > 0 && takeCreatedAt > 0 && itemCreatedAt >= (takeCreatedAt - 3000);
-                        if (wasCreatedDuringTake && (item.expected_quantity || 0) > 0) {
-                            itemsToFixInDb.push(item.id);
-                            return { ...item, expected_quantity: 0 };
-                        }
-                        return item;
-                    });
+                const items = await fetchAllRows(() =>
+                    supabase
+                        .from('stock_take_items')
+                        .select('*, stock_items(id, name, barcode, purchase_price, description, location, assigned_to, created_at)')
+                        .eq('stock_take_id', data.id)
+                        .order('id', { ascending: true })
+                );
+                const takeCreatedAt = data.created_at ? new Date(data.created_at).getTime() : 0;
+                const itemsToFixInDb = [];
+                const normalizedItems = items.map(item => {
+                    const itemCreatedAt = item.stock_items?.created_at ? new Date(item.stock_items.created_at).getTime() : 0;
+                    const wasCreatedDuringTake = itemCreatedAt > 0 && takeCreatedAt > 0 && itemCreatedAt >= (takeCreatedAt - 3000);
+                    if (wasCreatedDuringTake && (item.expected_quantity || 0) > 0) {
+                        itemsToFixInDb.push(item.id);
+                        return { ...item, expected_quantity: 0 };
+                    }
+                    return item;
+                });
 
-                    if (itemsToFixInDb.length > 0) {
+                if (itemsToFixInDb.length > 0) {
+                    for (let i = 0; i < itemsToFixInDb.length; i += SUPABASE_IN_CHUNK_SIZE) {
+                        const chunk = itemsToFixInDb.slice(i, i + SUPABASE_IN_CHUNK_SIZE);
                         supabase
                             .from('stock_take_items')
                             .update({ expected_quantity: 0 })
-                            .in('id', itemsToFixInDb)
+                            .in('id', chunk)
                             .then();
                     }
-
-                    setStockTakeItems(normalizedItems);
                 }
+
+                setStockTakeItems(normalizedItems);
             } else {
                 setActiveStockTake(null);
                 setStockTakeItems([]);
@@ -618,13 +656,15 @@ const StockTakePage = ({
         }
         setHistoryLoading(true);
         try {
-            const { data, error } = await supabase
-                .from('stock_takes')
-                .select('*')
-                .eq('status', 'COMPLETED')
-                .order('completed_at', { ascending: false });
-            if (error) throw error;
-            setHistoricalTakes(data || []);
+            const data = await fetchAllRows(() =>
+                supabase
+                    .from('stock_takes')
+                    .select('*')
+                    .eq('status', 'COMPLETED')
+                    .order('completed_at', { ascending: false })
+                    .order('id', { ascending: true })
+            );
+            setHistoricalTakes(data);
         } catch(err) {
             console.error("Error fetching history", err);
         } finally {
@@ -642,14 +682,16 @@ const StockTakePage = ({
         setHistoryLoading(true);
         try {
             setSelectedHistoryReport(st);
-            const { data: items, error } = await supabase
-                .from('stock_take_items')
-                .select('*, stock_items(id, name, barcode, purchase_price, description, location, assigned_to, created_at)')
-                .eq('stock_take_id', st.id);
-            if (error) throw error;
+            const items = await fetchAllRows(() =>
+                supabase
+                    .from('stock_take_items')
+                    .select('*, stock_items(id, name, barcode, purchase_price, description, location, assigned_to, created_at)')
+                    .eq('stock_take_id', st.id)
+                    .order('id', { ascending: true })
+            );
             
             // Enrich items with fallbacks from stockMap and itemTypes
-            const enriched = (items || []).map(item => {
+            const enriched = items.map(item => {
                 const stockItemFallback = stockMap.get(item.item_id);
                 const rawName = item.stock_items?.name || stockItemFallback?.name;
                 const meta = itemTypesMap[rawName] || (Array.isArray(itemTypes) ? itemTypes.find(it => it.name === rawName || it.id === item.item_id) : null) || {};
@@ -787,17 +829,19 @@ const StockTakePage = ({
             }
             if (stError) throw stError;
 
-            // 2. Snapshot existing stock (only for FULL stock take)
+            // 2. Snapshot existing stock (only for FULL stock take) - paginated beyond 1000 rows
             if (stockTakeType === 'FULL') {
-                const { data: allStockItems, error: fetchError } = await supabase
-                    .from('stock_items')
-                    .select('id, location, assigned_to')
-                    .eq('assigned_to', 'Unassigned')
-                    .eq('location', targetLocation);
-                if (fetchError) throw fetchError;
+                const allStockItems = await fetchAllRows(() =>
+                    supabase
+                        .from('stock_items')
+                        .select('id, location, assigned_to')
+                        .eq('assigned_to', 'Unassigned')
+                        .eq('location', targetLocation)
+                        .order('id', { ascending: true })
+                );
 
-                if (allStockItems && allStockItems.length > 0) {
-                    // Batch insert into stock_take_items
+                if (allStockItems.length > 0) {
+                    // Batch insert into stock_take_items in safe chunks
                     const itemsToInsert = allStockItems.map(item => ({
                         stock_take_id: st.id,
                         item_id: item.id,
@@ -805,15 +849,18 @@ const StockTakePage = ({
                         counted_quantity: 0,
                         status: 'PENDING'
                     }));
-                    
-                    const { error: insertItemsError } = await supabase
-                        .from('stock_take_items')
-                        .insert(itemsToInsert);
-                        
-                    if (insertItemsError) throw insertItemsError;
+
+                    for (let i = 0; i < itemsToInsert.length; i += SUPABASE_INSERT_CHUNK_SIZE) {
+                        const chunk = itemsToInsert.slice(i, i + SUPABASE_INSERT_CHUNK_SIZE);
+                        const { error: insertItemsError } = await supabase
+                            .from('stock_take_items')
+                            .insert(chunk);
+                        if (insertItemsError) throw insertItemsError;
+                    }
                 }
             }
 
+            setNewSerialProductLock(null);
             await fetchActiveStockTake();
             
         } catch (err) {
@@ -854,42 +901,49 @@ const StockTakePage = ({
             const targetLocation = activeStockTake.location || 'Flamstead';
             const completedAt = new Date().toISOString();
             const auditorName = selectedProfile?.name || userProfile?.full_name || 'Stock Auditor';
+            const takeCreatedAt = activeStockTake.created_at ? new Date(activeStockTake.created_at).getTime() : 0;
 
-            // 1. Mark stock take as COMPLETED (permanently saving audit history)
-            const { error: completeError } = await supabase
-                .from('stock_takes')
-                .update({ status: 'COMPLETED', completed_at: completedAt })
-                .eq('id', activeStockTake.id);
-            if (completeError) throw completeError;
+            // 1. Fetch all recorded stock take items for this audit (paginated past 1,000 rows)
+            const takeItems = await fetchAllRows(() =>
+                supabase
+                    .from('stock_take_items')
+                    .select('*, stock_items(id, name, barcode, purchase_price, description, location, assigned_to, created_at)')
+                    .eq('stock_take_id', activeStockTake.id)
+                    .order('id', { ascending: true })
+            );
 
-            // 2. Fetch all recorded stock take items for this audit
-            const { data: takeItems, error: itemsFetchError } = await supabase
-                .from('stock_take_items')
-                .select('*, stock_items(id, name, barcode, purchase_price, description, location, assigned_to, created_at)')
-                .eq('stock_take_id', activeStockTake.id);
-            if (itemsFetchError) throw itemsFetchError;
-
-            // Snapshot current prices into stock_take_items for historical preservation
-            for (const item of (takeItems || [])) {
+            // 2. Snapshot current prices into stock_take_items in batched chunks per distinct price
+            const idsByPrice = new Map();
+            for (const item of takeItems) {
                 const stockItemFallback = stockMap.get(item.item_id);
                 const rawName = item.stock_items?.name || stockItemFallback?.name;
                 const meta = itemTypesMap[rawName] || (Array.isArray(itemTypes) ? itemTypes.find(it => it.name === rawName || it.id === item.item_id) : null) || {};
                 const sp = Array.isArray(supplierPartNumbers) ? supplierPartNumbers.find(p => (meta.id && p.item_type_id === meta.id) || p.item_name === rawName || p.item_types?.name === rawName) : null;
                 const spPrice = parseFloat(sp?.purchase_price) || 0;
                 const currentPrice = spPrice > 0 ? spPrice : (parseFloat(item.stock_items?.purchase_price ?? stockItemFallback?.purchase_price ?? 0) || 0);
-
-                try {
-                    await supabase
-                        .from('stock_take_items')
-                        .update({ purchase_price: currentPrice })
-                        .eq('id', item.id);
-                } catch (snapErr) {
-                    // Ignore if purchase_price column doesn't exist
+                if (!idsByPrice.has(currentPrice)) {
+                    idsByPrice.set(currentPrice, []);
                 }
+                idsByPrice.get(currentPrice).push(item.id);
+            }
+
+            try {
+                for (const [priceVal, ids] of idsByPrice.entries()) {
+                    for (let i = 0; i < ids.length; i += SUPABASE_IN_CHUNK_SIZE) {
+                        const chunk = ids.slice(i, i + SUPABASE_IN_CHUNK_SIZE);
+                        const { error: snapErr } = await supabase
+                            .from('stock_take_items')
+                            .update({ purchase_price: priceVal })
+                            .in('id', chunk);
+                        if (snapErr) throw snapErr;
+                    }
+                }
+            } catch (snapErr) {
+                // Ignore if purchase_price column doesn't exist
             }
 
             // 3. Group by product/item type to determine target counts
-            const groupedTakeItems = groupStockTakeByItemType(takeItems || []);
+            const groupedTakeItems = groupStockTakeByItemType(takeItems);
 
             // For FULL stock take, reconcile all audited item types in that location
             // For ROLLING stock take, reconcile item types that were actually scanned/audited
@@ -907,49 +961,55 @@ const StockTakePage = ({
                     ? activeStockTake.location 
                     : (group.rawItems.find(r => r.stock_items?.location)?.stock_items?.location || targetLocation);
 
-                const rawItemIds = group.rawItems.map(r => r.item_id).filter(Boolean);
+                const rawItemIds = Array.from(new Set(group.rawItems.map(r => r.item_id).filter(Boolean)));
                 const countedItemIds = new Set(
                     group.rawItems
                         .filter(r => (r.counted_quantity || 0) > 0 && r.item_id)
                         .map(r => r.item_id)
                 );
 
-                // Fetch current live stock items for this group by recorded IDs and by Name/Location
+                // Fetch current live stock items for this group by recorded IDs (chunked)
                 let dbItemsById = [];
-                if (rawItemIds.length > 0) {
+                for (let i = 0; i < rawItemIds.length; i += SUPABASE_IN_CHUNK_SIZE) {
+                    const chunk = rawItemIds.slice(i, i + SUPABASE_IN_CHUNK_SIZE);
                     const { data: byIdData, error: byIdError } = await supabase
                         .from('stock_items')
                         .select('*')
-                        .in('id', rawItemIds);
-                    if (!byIdError && byIdData) {
-                        dbItemsById = byIdData;
-                    }
+                        .in('id', chunk);
+                    if (byIdError) throw byIdError;
+                    if (byIdData) dbItemsById.push(...byIdData);
                 }
 
                 // 4a. Return any counted items that are still assigned to a team back to storehouse stock
                 const meta = itemTypesMap[group.name] || (Array.isArray(itemTypes) ? itemTypes.find(it => it.name === group.name) : null) || {};
                 const itemsToReturn = dbItemsById.filter(item => countedItemIds.has(item.id) && isAssignedToTeam(item.assigned_to));
+                const returnedIdSet = new Set();
 
                 if (itemsToReturn.length > 0) {
                     const returnIds = itemsToReturn.map(i => i.id);
-                    const { error: returnError } = await supabase
-                        .from('stock_items')
-                        .update({
-                            assigned_to: Team.UNASSIGNED,
-                            location: groupLoc,
-                            assigned_at: null,
-                            assigned_by: null
-                        })
-                        .in('id', returnIds);
+                    returnIds.forEach(id => returnedIdSet.add(id));
 
-                    if (returnError) {
-                        console.error(`Failed to return counted items for ${group.name}:`, returnError);
-                        throw returnError;
+                    for (let i = 0; i < returnIds.length; i += SUPABASE_IN_CHUNK_SIZE) {
+                        const chunk = returnIds.slice(i, i + SUPABASE_IN_CHUNK_SIZE);
+                        const { error: returnError } = await supabase
+                            .from('stock_items')
+                            .update({
+                                assigned_to: Team.UNASSIGNED,
+                                location: groupLoc,
+                                assigned_at: null,
+                                assigned_by: null
+                            })
+                            .in('id', chunk);
+
+                        if (returnError) {
+                            console.error(`Failed to return counted items for ${group.name}:`, returnError);
+                            throw returnError;
+                        }
                     }
 
                     if (typeof setStock === 'function') {
                         setStock(prev => prev.map(item => {
-                            if (returnIds.includes(item.id)) {
+                            if (returnedIdSet.has(item.id)) {
                                 return {
                                     ...item,
                                     assigned_to: Team.UNASSIGNED,
@@ -972,27 +1032,30 @@ const StockTakePage = ({
                         user_id: user?.id || null,
                         username: auditorName
                     }));
-                    await supabase.from('stock_movements').insert(returnMovements);
+                    for (let i = 0; i < returnMovements.length; i += SUPABASE_INSERT_CHUNK_SIZE) {
+                        const chunk = returnMovements.slice(i, i + SUPABASE_INSERT_CHUNK_SIZE);
+                        const { error: retMovErr } = await supabase.from('stock_movements').insert(chunk);
+                        if (retMovErr) console.error(`Return movement log warning for ${group.name}:`, retMovErr.message);
+                    }
 
-                    const returnIdSet = new Set(returnIds);
                     dbItemsById = dbItemsById.map(item =>
-                        returnIdSet.has(item.id)
+                        returnedIdSet.has(item.id)
                             ? { ...item, assigned_to: Team.UNASSIGNED, location: groupLoc, assigned_at: null, assigned_by: null }
                             : item
                     );
                     returnedCount += itemsToReturn.length;
                 }
 
-                let dbItemsByName = [];
-                const { data: byNameData, error: byNameError } = await supabase
-                    .from('stock_items')
-                    .select('*')
-                    .ilike('name', group.name.trim())
-                    .eq('location', groupLoc)
-                    .or('assigned_to.eq.Unassigned,assigned_to.is.null,assigned_to.eq.');
-                if (!byNameError && byNameData) {
-                    dbItemsByName = byNameData;
-                }
+                // Fetch all unassigned live items for this product at groupLoc (paginated past 1,000 rows)
+                const dbItemsByName = await fetchAllRows(() =>
+                    supabase
+                        .from('stock_items')
+                        .select('*')
+                        .ilike('name', group.name.trim())
+                        .eq('location', groupLoc)
+                        .or('assigned_to.eq.Unassigned,assigned_to.is.null,assigned_to.eq.')
+                        .order('id', { ascending: true })
+                );
 
                 // Merge and filter only currently unassigned stock items
                 const itemMap = new Map();
@@ -1008,6 +1071,8 @@ const StockTakePage = ({
                 const currentDbItems = Array.from(itemMap.values());
                 const currentCount = currentDbItems.length;
                 const diff = targetCount - currentCount;
+                const writtenOffIdSet = new Set();
+                const insertedInFinaliseIdSet = new Set();
 
                 if (diff > 0) {
                     // Scanned more than on record: ADD diff items to stock_items
@@ -1031,22 +1096,26 @@ const StockTakePage = ({
                         });
                     }
 
-                    const { data: inserted, error: insertError } = await supabase
-                        .from('stock_items')
-                        .insert(newItems)
-                        .select();
-
-                    if (insertError) {
-                        console.error(`Failed to add stock items for ${group.name}:`, insertError);
-                        throw insertError;
+                    const insertedAll = [];
+                    for (let i = 0; i < newItems.length; i += SUPABASE_INSERT_CHUNK_SIZE) {
+                        const chunk = newItems.slice(i, i + SUPABASE_INSERT_CHUNK_SIZE);
+                        const { data: inserted, error: insertError } = await supabase
+                            .from('stock_items')
+                            .insert(chunk)
+                            .select();
+                        if (insertError) {
+                            console.error(`Failed to add stock items for ${group.name}:`, insertError);
+                            throw insertError;
+                        }
+                        if (inserted) insertedAll.push(...inserted);
                     }
 
-                    if (inserted && inserted.length > 0) {
+                    if (insertedAll.length > 0) {
+                        insertedAll.forEach(item => insertedInFinaliseIdSet.add(item.id));
                         if (typeof setStock === 'function') {
-                            setStock(prev => [...prev, ...inserted]);
+                            setStock(prev => [...prev, ...insertedAll]);
                         }
-                        // Log inventory movement
-                        const movements = inserted.map(item => ({
+                        const movements = insertedAll.map(item => ({
                             item_id: item.id,
                             item_barcode: item.barcode,
                             item_name: group.name,
@@ -1056,7 +1125,11 @@ const StockTakePage = ({
                             user_id: user?.id || null,
                             username: auditorName
                         }));
-                        await supabase.from('stock_movements').insert(movements);
+                        for (let i = 0; i < movements.length; i += SUPABASE_INSERT_CHUNK_SIZE) {
+                            const chunk = movements.slice(i, i + SUPABASE_INSERT_CHUNK_SIZE);
+                            const { error: movErr } = await supabase.from('stock_movements').insert(chunk);
+                            if (movErr) console.error(`Surplus movement log warning for ${group.name}:`, movErr.message);
+                        }
                     }
                     reconciledCount++;
                 } else if (diff < 0) {
@@ -1079,25 +1152,29 @@ const StockTakePage = ({
 
                     const itemsToRemove = sortedCurrent.slice(0, toRemoveCount);
                     const idsToRemove = itemsToRemove.map(i => i.id);
+                    idsToRemove.forEach(id => writtenOffIdSet.add(id));
 
-                    const { error: writeOffError } = await supabase
-                        .from('stock_items')
-                        .update({
-                            assigned_to: 'Stock Take Discrepancy (Missing)',
-                            location: 'Discrepancy',
-                            assigned_at: completedAt,
-                            assigned_by: auditorName
-                        })
-                        .in('id', idsToRemove);
+                    for (let i = 0; i < idsToRemove.length; i += SUPABASE_IN_CHUNK_SIZE) {
+                        const chunk = idsToRemove.slice(i, i + SUPABASE_IN_CHUNK_SIZE);
+                        const { error: writeOffError } = await supabase
+                            .from('stock_items')
+                            .update({
+                                assigned_to: 'Stock Take Discrepancy (Missing)',
+                                location: 'Discrepancy',
+                                assigned_at: completedAt,
+                                assigned_by: auditorName
+                            })
+                            .in('id', chunk);
 
-                    if (writeOffError) {
-                        console.error(`Failed to write off missing stock for ${group.name}:`, writeOffError);
-                        throw writeOffError;
+                        if (writeOffError) {
+                            console.error(`Failed to write off missing stock for ${group.name}:`, writeOffError);
+                            throw writeOffError;
+                        }
                     }
 
                     if (typeof setStock === 'function') {
                         setStock(prev => prev.map(item => {
-                            if (idsToRemove.includes(item.id)) {
+                            if (writtenOffIdSet.has(item.id)) {
                                 return {
                                     ...item,
                                     assigned_to: 'Stock Take Discrepancy (Missing)',
@@ -1110,7 +1187,6 @@ const StockTakePage = ({
                         }));
                     }
 
-                    // Log inventory movement
                     const movements = itemsToRemove.map(item => ({
                         item_id: item.id,
                         item_barcode: item.barcode || group.barcodeDisplay || 'N/A',
@@ -1121,15 +1197,79 @@ const StockTakePage = ({
                         user_id: user?.id || null,
                         username: auditorName
                     }));
-                    await supabase.from('stock_movements').insert(movements);
+                    for (let i = 0; i < movements.length; i += SUPABASE_INSERT_CHUNK_SIZE) {
+                        const chunk = movements.slice(i, i + SUPABASE_INSERT_CHUNK_SIZE);
+                        const { error: movErr } = await supabase.from('stock_movements').insert(chunk);
+                        if (movErr) console.error(`Write-off movement log warning for ${group.name}:`, movErr.message);
+                    }
                     reconciledCount++;
                 } else {
-                    // diff === 0, count already matched exactly
                     reconciledCount++;
+                }
+
+                // 4b. Ensure IN movements are recorded for brand-new serials/items created during this stock take
+                const newlyAddedCountedItems = [];
+                for (const raw of group.rawItems) {
+                    if ((raw.counted_quantity || 0) <= 0 || !raw.item_id) continue;
+                    if (returnedIdSet.has(raw.item_id) || writtenOffIdSet.has(raw.item_id) || insertedInFinaliseIdSet.has(raw.item_id)) continue;
+                    const liveItem = itemMap.get(raw.item_id) || dbItemsById.find(d => d.id === raw.item_id) || raw.stock_items;
+                    const itemCreatedAt = liveItem?.created_at ? new Date(liveItem.created_at).getTime() : 0;
+                    const wasCreatedDuringTake = itemCreatedAt > 0 && takeCreatedAt > 0 && itemCreatedAt >= (takeCreatedAt - 3000);
+                    if (wasCreatedDuringTake) {
+                        newlyAddedCountedItems.push({
+                            id: raw.item_id,
+                            barcode: liveItem?.barcode || group.barcodeDisplay || 'N/A',
+                            name: liveItem?.name || group.name
+                        });
+                    }
+                }
+
+                if (newlyAddedCountedItems.length > 0) {
+                    const existingInMovementIds = new Set();
+                    const checkIds = newlyAddedCountedItems.map(i => i.id);
+                    for (let i = 0; i < checkIds.length; i += SUPABASE_IN_CHUNK_SIZE) {
+                        const chunk = checkIds.slice(i, i + SUPABASE_IN_CHUNK_SIZE);
+                        const { data: existingMoves } = await supabase
+                            .from('stock_movements')
+                            .select('item_id')
+                            .in('item_id', chunk)
+                            .eq('movement_type', 'IN');
+                        if (Array.isArray(existingMoves)) {
+                            existingMoves.forEach(m => { if (m.item_id) existingInMovementIds.add(m.item_id); });
+                        }
+                    }
+
+                    const newItemMovements = newlyAddedCountedItems
+                        .filter(item => !existingInMovementIds.has(item.id))
+                        .map(item => ({
+                            item_id: item.id,
+                            item_barcode: item.barcode,
+                            item_name: item.name,
+                            movement_type: 'IN',
+                            location_from: 'Stock Take Reconciliation',
+                            location_to: groupLoc,
+                            user_id: user?.id || null,
+                            username: auditorName
+                        }));
+
+                    for (let i = 0; i < newItemMovements.length; i += SUPABASE_INSERT_CHUNK_SIZE) {
+                        const chunk = newItemMovements.slice(i, i + SUPABASE_INSERT_CHUNK_SIZE);
+                        const { error: newMovErr } = await supabase.from('stock_movements').insert(chunk);
+                        if (newMovErr) console.error(`New stock take item movement log warning for ${group.name}:`, newMovErr.message);
+                    }
                 }
             }
 
-            // 5. Trigger live stock refetch across the entire app so all views update immediately
+            // 5. Mark stock take as COMPLETED only after reconciliation succeeds
+            const { error: completeError } = await supabase
+                .from('stock_takes')
+                .update({ status: 'COMPLETED', completed_at: completedAt })
+                .eq('id', activeStockTake.id);
+            if (completeError) throw completeError;
+
+            setNewSerialProductLock(null);
+
+            // 6. Trigger live stock refetch across the entire app so all views update immediately
             if (refetchStock) {
                 await refetchStock();
             }
@@ -1137,7 +1277,7 @@ const StockTakePage = ({
             const completedST = { ...activeStockTake, status: 'COMPLETED', completed_at: completedAt };
             await fetchActiveStockTake();
             
-            // 6. Navigate directly to the new report in History
+            // 7. Navigate directly to the new report in History
             await fetchHistory();
             await fetchHistoryReport(completedST);
             setActiveTab('history');
@@ -1165,6 +1305,7 @@ const StockTakePage = ({
             trainingManager.cancelStockTake();
             setActiveStockTake(null);
             setStockTakeItems([]);
+            setNewSerialProductLock(null);
             setLoading(false);
             if (typeof refetchStock === 'function') {
                 await refetchStock();
@@ -1173,15 +1314,18 @@ const StockTakePage = ({
         }
         try {
             // 1. Find all stock_take_items for this active stock take to detect items created during the uncompleted take
-            const { data: takeItems } = await supabase
-                .from('stock_take_items')
-                .select('id, item_id, expected_quantity, stock_items(id, created_at)')
-                .eq('stock_take_id', activeStockTake.id);
+            const takeItems = await fetchAllRows(() =>
+                supabase
+                    .from('stock_take_items')
+                    .select('id, item_id, expected_quantity, stock_items(id, created_at)')
+                    .eq('stock_take_id', activeStockTake.id)
+                    .order('id', { ascending: true })
+            );
 
             const takeCreatedAt = activeStockTake.created_at ? new Date(activeStockTake.created_at).getTime() : 0;
             const itemsToDeleteFromStock = [];
 
-            if (takeItems && takeItems.length > 0) {
+            if (takeItems.length > 0) {
                 takeItems.forEach(ti => {
                     const itemCreated = ti.stock_items?.created_at ? new Date(ti.stock_items.created_at).getTime() : 0;
                     // Items added during this uncompleted take have expected_quantity = 0 or were created during the active stock take
@@ -1205,17 +1349,20 @@ const StockTakePage = ({
                 
             if (error) throw error;
 
-            // 3. Delete any newly created stock_items that were created during this uncompleted take
-            if (itemsToDeleteFromStock.length > 0) {
+            // 3. Delete any newly created stock_items that were created during this uncompleted take (chunked)
+            const uniqueIdsToDelete = Array.from(new Set(itemsToDeleteFromStock));
+            for (let i = 0; i < uniqueIdsToDelete.length; i += SUPABASE_IN_CHUNK_SIZE) {
+                const chunk = uniqueIdsToDelete.slice(i, i + SUPABASE_IN_CHUNK_SIZE);
                 await supabase
                     .from('stock_items')
                     .delete()
-                    .in('id', itemsToDeleteFromStock);
+                    .in('id', chunk);
             }
 
             // 4. Reset local state
             setActiveStockTake(null);
             setStockTakeItems([]);
+            setNewSerialProductLock(null);
             await fetchActiveStockTake();
 
             // 5. Refetch live inventory so counts immediately revert cleanly in dashboard and reports
@@ -1287,6 +1434,324 @@ const StockTakePage = ({
         }
     };
 
+    const registerNewSerialInStockTake = async (rawSerial, itemTypeName, partNumber = '') => {
+        if (!activeStockTakeRef.current || !itemTypeName) return false;
+        const scanCheck = detectConcatenatedBarcode(rawSerial);
+        if (scanCheck.kind === 'concatenated_batch') {
+            setLastScanned({
+                success: false,
+                message: `Joined barcode scan blocked (${scanCheck.segments.join(' + ')}). Please scan one barcode at a time.`
+            });
+            return false;
+        }
+        const cleanSerial = scanCheck.normalized || normalizeBarcodeInput(rawSerial);
+        if (!cleanSerial) return false;
+
+        const currentTargetLocation = activeStockTakeRef.current?.location || 'Flamstead';
+        const meta = itemTypesMap[itemTypeName] || (Array.isArray(itemTypes) ? itemTypes.find(it => it.name === itemTypeName) : null) || { name: itemTypeName };
+        const spPart = Array.isArray(supplierPartNumbers)
+            ? (
+                (partNumber && supplierPartNumbers.find(p =>
+                    ((meta.id && p.item_type_id === meta.id) || p.item_name === itemTypeName || p.item_types?.name === itemTypeName) &&
+                    String(p.part_number || '').trim().toLowerCase() === String(partNumber).trim().toLowerCase()
+                )) ||
+                supplierPartNumbers.find(p => (meta.id && p.item_type_id === meta.id) || p.item_name === itemTypeName || p.item_types?.name === itemTypeName)
+            )
+            : null;
+        const itemPrice = parseFloat(spPart?.purchase_price ?? meta.purchase_price ?? 0) || 0;
+        const isUniqueType = !!(meta.is_unique || (meta.category && meta.category.toLowerCase().includes('meter')) || itemTypeName.toLowerCase().includes('meter'));
+
+        if (isTrainingMode) {
+            const res = trainingManager.scanStockTakeItem({
+                barcode: cleanSerial,
+                location: currentTargetLocation,
+                matchedItemType: { ...meta, name: itemTypeName, price: itemPrice }
+            });
+            setStockTakeItems([...trainingManager.getStockTakeItems(activeStockTakeRef.current.id)]);
+            if (typeof refetchStock === 'function') refetchStock();
+
+            const itemDisplayName = res.item.stock_items?.name || itemTypeName;
+            const returnedTeam = isAssignedToTeam(res.item.stock_items?.assigned_to) ? res.item.stock_items.assigned_to : null;
+            setExpandedActiveTypes(prev => ({ ...prev, [itemDisplayName]: true }));
+            playBeep(returnedTeam ? 'warn' : 'success');
+            setLastScanned({
+                success: true,
+                variant: returnedTeam ? 'warning' : 'success',
+                message: returnedTeam
+                    ? `↩️ Due to Return to System: ${itemDisplayName} (${cleanSerial}) is signed out to ${returnedTeam} and is marked to be returned to ${currentTargetLocation} stock when you finalise.`
+                    : `Added & Counted ${itemDisplayName} (${cleanSerial}) — will be added to ${currentTargetLocation} stock on finalise.`
+            });
+            setTimeout(() => setLastScanned(null), returnedTeam ? 8000 : 4000);
+            return true;
+        }
+
+        const { data: { session } } = await supabase.auth.getSession();
+        const user = session?.user;
+
+        if (!isUniqueType) {
+            // Bulk / non-unique product assigned to an unrecognised barcode
+            const currentStockTakeItems = stockTakeItemsRef.current;
+            let takeItemsForProduct = currentStockTakeItems.filter(i => {
+                const name = i.stock_items?.name || stockMap.get(i.item_id)?.name;
+                return name === itemTypeName;
+            });
+
+            let newItemsInserted = [];
+            if (takeItemsForProduct.length === 0) {
+                const dbStockAtLocation = await fetchAllRows(() =>
+                    supabase
+                        .from('stock_items')
+                        .select('*')
+                        .eq('name', itemTypeName)
+                        .eq('location', currentTargetLocation)
+                        .eq('assigned_to', 'Unassigned')
+                        .order('id', { ascending: true })
+                );
+
+                if (dbStockAtLocation.length > 0) {
+                    const itemsToInsert = dbStockAtLocation.map(item => ({
+                        stock_take_id: activeStockTakeRef.current.id,
+                        item_id: item.id,
+                        expected_quantity: 1,
+                        counted_quantity: 0,
+                        status: 'PENDING'
+                    }));
+                    for (let i = 0; i < itemsToInsert.length; i += SUPABASE_INSERT_CHUNK_SIZE) {
+                        const chunk = itemsToInsert.slice(i, i + SUPABASE_INSERT_CHUNK_SIZE);
+                        const { data: insertedChunk, error: insertError } = await supabase
+                            .from('stock_take_items')
+                            .insert(chunk)
+                            .select('*, stock_items(id, name, barcode, purchase_price, description, location, assigned_to, created_at)');
+                        if (insertError) throw insertError;
+                        if (insertedChunk) {
+                            takeItemsForProduct.push(...insertedChunk);
+                            newItemsInserted.push(...insertedChunk);
+                        }
+                    }
+                } else {
+                    const { data: newStockRow, error: stockCreateError } = await supabase
+                        .from('stock_items')
+                        .insert([{
+                            name: itemTypeName,
+                            barcode: meta.barcode || cleanSerial,
+                            purchase_price: itemPrice,
+                            description: meta.description || null,
+                            location: currentTargetLocation,
+                            assigned_to: 'Unassigned',
+                            user_id: user?.id || null
+                        }])
+                        .select()
+                        .single();
+                    if (stockCreateError) throw stockCreateError;
+
+                    const { data: insertedTakeItem, error: takeInsertError } = await supabase
+                        .from('stock_take_items')
+                        .insert([{
+                            stock_take_id: activeStockTakeRef.current.id,
+                            item_id: newStockRow.id,
+                            expected_quantity: 0,
+                            counted_quantity: 0,
+                            status: 'PENDING'
+                        }])
+                        .select('*, stock_items(id, name, barcode, purchase_price, description, location, assigned_to, created_at)')
+                        .single();
+                    if (takeInsertError) throw takeInsertError;
+                    takeItemsForProduct = [insertedTakeItem];
+                    newItemsInserted = [insertedTakeItem];
+                }
+            }
+
+            if (newItemsInserted.length > 0) {
+                setStockTakeItems(prev => [...prev, ...newItemsInserted]);
+            }
+
+            const takeItemToUpdate = takeItemsForProduct.find(i => (i.counted_quantity || 0) === 0) || takeItemsForProduct[0];
+            const newQuantity = (takeItemToUpdate.counted_quantity || 0) + 1;
+            const { error: updateError } = await supabase
+                .from('stock_take_items')
+                .update({ counted_quantity: newQuantity, status: 'COUNTED' })
+                .eq('id', takeItemToUpdate.id);
+            if (updateError) throw updateError;
+
+            setStockTakeItems(prev => prev.map(i =>
+                i.id === takeItemToUpdate.id ? { ...i, counted_quantity: newQuantity, status: 'COUNTED' } : i
+            ));
+            setExpandedActiveTypes(prev => ({ ...prev, [itemTypeName]: true }));
+            playBeep('success');
+            setLastScanned({
+                success: true,
+                message: `Counted +1 ${itemTypeName} (${cleanSerial})`
+            });
+            setTimeout(() => setLastScanned(null), 4000);
+            return true;
+        }
+
+        // Unique / Serialised item registration
+        const serialLower = cleanSerial.toLowerCase();
+        const existingInTake = stockTakeItemsRef.current.find(sti => {
+            const bc = (sti.stock_items?.barcode || stockMap.get(sti.item_id)?.barcode || '').trim().toLowerCase();
+            return bc === serialLower;
+        });
+
+        if (existingInTake) {
+            const existingAssigned = existingInTake.stock_items?.assigned_to ?? stockMap.get(existingInTake.item_id)?.assigned_to;
+            const returnedTeam = isAssignedToTeam(existingAssigned) ? existingAssigned : null;
+            if ((existingInTake.counted_quantity || 0) > 0) {
+                playBeep('warn');
+                if (returnedTeam) {
+                    setExpandedActiveTypes(prev => ({ ...prev, [itemTypeName]: true }));
+                    setLastScanned({
+                        success: true,
+                        variant: 'warning',
+                        message: `↩️ Due to Return to System: ${itemTypeName} (${cleanSerial}) is signed out to ${returnedTeam} and is already marked to be returned on finalise.`
+                    });
+                    setTimeout(() => setLastScanned(null), 8000);
+                    return true;
+                }
+                setLastScanned({
+                    success: false,
+                    message: `Serial "${cleanSerial}" is already counted in this stock take.`
+                });
+                return false;
+            }
+
+            const { error: updErr } = await supabase
+                .from('stock_take_items')
+                .update({ counted_quantity: 1, status: 'COUNTED' })
+                .eq('id', existingInTake.id);
+            if (updErr) throw updErr;
+
+            setStockTakeItems(prev => prev.map(i =>
+                i.id === existingInTake.id ? { ...i, counted_quantity: 1, status: 'COUNTED' } : i
+            ));
+            setExpandedActiveTypes(prev => ({ ...prev, [itemTypeName]: true }));
+            playBeep(returnedTeam ? 'warn' : 'success');
+            setLastScanned({
+                success: true,
+                variant: returnedTeam ? 'warning' : 'success',
+                message: returnedTeam
+                    ? `↩️ Due to Return to System: ${itemTypeName} (${cleanSerial}) is signed out to ${returnedTeam} and is marked to be returned to ${currentTargetLocation} stock on finalise.`
+                    : `Scanned ${itemTypeName} (Serial ${cleanSerial}) (+1 Counted)`
+            });
+            setTimeout(() => setLastScanned(null), returnedTeam ? 8000 : 4000);
+            return true;
+        }
+
+        // Check live stock_items first in case serial exists in DB (e.g. another location or signed out to a team)
+        const { data: liveMatches, error: liveErr } = await supabase
+            .from('stock_items')
+            .select('*')
+            .ilike('barcode', cleanSerial)
+            .limit(10);
+        if (liveErr) throw liveErr;
+
+        let targetStockItem = null;
+        let isBrandNewSerial = false;
+
+        if (liveMatches && liveMatches.length > 0) {
+            targetStockItem = liveMatches.find(r => isAssignedToTeam(r.assigned_to))
+                || liveMatches.find(r => r.location === currentTargetLocation)
+                || liveMatches[0];
+        } else {
+            isBrandNewSerial = true;
+            const { data: createdStock, error: createErr } = await supabase
+                .from('stock_items')
+                .insert([{
+                    name: itemTypeName,
+                    barcode: cleanSerial,
+                    purchase_price: itemPrice,
+                    description: meta.description || null,
+                    location: currentTargetLocation,
+                    assigned_to: 'Unassigned',
+                    user_id: user?.id || null
+                }])
+                .select()
+                .single();
+            if (createErr) throw createErr;
+            targetStockItem = createdStock;
+        }
+
+        const wasInStockBefore = !isBrandNewSerial &&
+            targetStockItem.location === currentTargetLocation &&
+            !isAssignedToTeam(targetStockItem.assigned_to);
+
+        const { data: insertedTakeItem, error: takeInsertErr } = await supabase
+            .from('stock_take_items')
+            .insert([{
+                stock_take_id: activeStockTakeRef.current.id,
+                item_id: targetStockItem.id,
+                expected_quantity: wasInStockBefore ? 1 : 0,
+                counted_quantity: 1,
+                status: 'COUNTED'
+            }])
+            .select('*, stock_items(id, name, barcode, purchase_price, description, location, assigned_to, created_at)')
+            .single();
+        if (takeInsertErr) throw takeInsertErr;
+
+        const resolvedRow = {
+            ...insertedTakeItem,
+            stock_items: insertedTakeItem.stock_items || targetStockItem
+        };
+        setStockTakeItems(prev => [...prev, resolvedRow]);
+
+        const displayName = resolvedRow.stock_items?.name || itemTypeName;
+        const returnedTeam = isAssignedToTeam(targetStockItem.assigned_to) ? targetStockItem.assigned_to : null;
+        setExpandedActiveTypes(prev => ({ ...prev, [displayName]: true }));
+        playBeep(returnedTeam ? 'warn' : 'success');
+        setLastScanned({
+            success: true,
+            variant: returnedTeam ? 'warning' : 'success',
+            message: returnedTeam
+                ? `↩️ Due to Return to System: ${displayName} (${cleanSerial}) is signed out to ${returnedTeam} and is marked to be returned to ${currentTargetLocation} stock on finalise.`
+                : isBrandNewSerial
+                    ? `✨ Added & Counted New Serial: ${displayName} (${cleanSerial}) — will be added to ${currentTargetLocation} stock when you finalise.`
+                    : `Scanned ${displayName} (Serial ${cleanSerial}) (+1 Counted)`
+        });
+        setTimeout(() => setLastScanned(null), returnedTeam ? 8000 : 4500);
+        return true;
+    };
+
+    const handleNewSerialSubmit = async (e) => {
+        if (e && e.preventDefault) e.preventDefault();
+        setNewSerialError('');
+
+        const serial = newSerialInput.trim();
+        if (!serial) {
+            setNewSerialError('Please enter the scanned Serial / Barcode.');
+            return;
+        }
+        if (!newSerialSelectedType) {
+            setNewSerialError('Please select which product this Serial / Barcode belongs to.');
+            return;
+        }
+
+        setNewSerialSubmitting(true);
+        try {
+            const ok = await registerNewSerialInStockTake(serial, newSerialSelectedType, newSerialSelectedPartNumber);
+            if (ok) {
+                if (newSerialRememberProduct) {
+                    setNewSerialProductLock({
+                        itemTypeName: newSerialSelectedType,
+                        partNumber: newSerialSelectedPartNumber || ''
+                    });
+                }
+                setIsNewSerialModalOpen(false);
+                setNewSerialInput('');
+                setNewSerialSearchQuery('');
+                setNewSerialError('');
+            } else {
+                setIsNewSerialModalOpen(false);
+            }
+        } catch (err) {
+            console.error('Error registering new serial/barcode in stock take:', err);
+            const selectedMeta = itemTypesMap[newSerialSelectedType] || {};
+            const isSelUnique = !!(selectedMeta.is_unique || (selectedMeta.category && selectedMeta.category.toLowerCase().includes('meter')) || (newSerialSelectedType && newSerialSelectedType.toLowerCase().includes('meter')));
+            setNewSerialError(err.message || `Failed to add ${newSerialSelectedType ? (isSelUnique ? 'serial number' : 'barcode') : 'Serial / Barcode'}.`);
+        } finally {
+            setNewSerialSubmitting(false);
+        }
+    };
+
     const handleScan = async (barcode) => {
         if (!barcode || !activeStockTakeRef.current) return;
         const scanCheck = detectConcatenatedBarcode(barcode);
@@ -1318,8 +1783,22 @@ const StockTakePage = ({
                 }
 
                 if (!matchedItemType) {
-                    if (logUnrecognizedBarcode) logUnrecognizedBarcode(rawBarcode);
-                    setLastScanned({ success: false, message: `Barcode/Part # ${rawBarcode} not found in system.` });
+                    const lockedProduct = newSerialProductLockRef.current;
+                    if (lockedProduct?.itemTypeName) {
+                        await registerNewSerialInStockTake(rawBarcode, lockedProduct.itemTypeName, lockedProduct.partNumber);
+                        return;
+                    }
+                    playBeep('warn');
+                    setNewSerialError('');
+                    setNewSerialInput(rawBarcode);
+                    setNewSerialSelectedType('');
+                    setNewSerialSelectedPartNumber('');
+                    setNewSerialSearchQuery('');
+                    setIsNewSerialModalOpen(true);
+                    setLastScanned({
+                        success: false,
+                        message: `Serial / Barcode "${rawBarcode}" is not on the system yet — select its product type to add & count it.`
+                    });
                     return;
                 }
 
@@ -1424,10 +1903,22 @@ const StockTakePage = ({
             }
 
             if (!matchedItemName) {
-                if (logUnrecognizedBarcode) {
-                    logUnrecognizedBarcode(rawBarcode);
+                const lockedProduct = newSerialProductLockRef.current;
+                if (lockedProduct?.itemTypeName) {
+                    await registerNewSerialInStockTake(rawBarcode, lockedProduct.itemTypeName, lockedProduct.partNumber);
+                    return;
                 }
-                setLastScanned({ success: false, message: `Barcode/Part # ${rawBarcode} not found in system.` });
+                playBeep('warn');
+                setNewSerialError('');
+                setNewSerialInput(rawBarcode);
+                setNewSerialSelectedType('');
+                setNewSerialSelectedPartNumber('');
+                setNewSerialSearchQuery('');
+                setIsNewSerialModalOpen(true);
+                setLastScanned({
+                    success: false,
+                    message: `Serial / Barcode "${rawBarcode}" is not on the system yet — select its product type to add & count it.`
+                });
                 return;
             }
 
@@ -1470,7 +1961,7 @@ const StockTakePage = ({
                             setTimeout(() => setLastScanned(null), 8000);
                             return;
                         }
-                        setLastScanned({ success: false, message: `Serial "${rawBarcode}" for ${matchedItemName} is already counted.` });
+                        setLastScanned({ success: false, message: `${isUniqueType ? 'Serial' : 'Barcode'} "${rawBarcode}" for ${matchedItemName} is already counted.` });
                         playBeep('warn');
                         return;
                     }
@@ -1496,7 +1987,7 @@ const StockTakePage = ({
                         variant: returnedTeam ? 'warning' : 'success',
                         message: returnedTeam
                             ? `↩️ Due to Return to System: ${matchedItemName} (${rawBarcode}) is signed out to ${returnedTeam} and is marked to be returned to ${currentTargetLocation} stock when you finalise.`
-                            : `Scanned ${matchedItemName} (Serial ${rawBarcode}) (+1 Counted)`
+                            : `Scanned ${matchedItemName} (${isUniqueType ? 'Serial' : 'Barcode'} ${rawBarcode}) (+1 Counted)`
                     });
                     playBeep(returnedTeam ? 'warn' : 'success');
                     setTimeout(() => setLastScanned(null), returnedTeam ? 8000 : 4000);
@@ -1530,7 +2021,7 @@ const StockTakePage = ({
                         variant: returnedTeam ? 'warning' : 'success',
                         message: returnedTeam
                             ? `↩️ Due to Return to System: ${matchedItemName} (${rawBarcode}) is signed out to ${returnedTeam} and is marked to be returned to ${currentTargetLocation} stock when you finalise.`
-                            : `Scanned ${matchedItemName} (Serial ${rawBarcode}) (+1 Counted)`
+                            : `Scanned ${matchedItemName} (${isUniqueType ? 'Serial' : 'Barcode'} ${rawBarcode}) (+1 Counted)`
                     });
                     playBeep(returnedTeam ? 'warn' : 'success');
                     setTimeout(() => setLastScanned(null), returnedTeam ? 8000 : 4000);
@@ -1567,13 +2058,16 @@ const StockTakePage = ({
             let newItemsInserted = [];
 
             if (takeItemsForProduct.length === 0) {
-                // Fetch unassigned stock items for this product physically located at targetLocation
-                const { data: dbStockAtLocation } = await supabase
-                    .from('stock_items')
-                    .select('*')
-                    .eq('name', matchedItemName)
-                    .eq('location', currentTargetLocation)
-                    .eq('assigned_to', 'Unassigned');
+                // Fetch all unassigned stock items for this product physically located at targetLocation (paginated past 1,000 rows)
+                const dbStockAtLocation = await fetchAllRows(() =>
+                    supabase
+                        .from('stock_items')
+                        .select('*')
+                        .eq('name', matchedItemName)
+                        .eq('location', currentTargetLocation)
+                        .eq('assigned_to', 'Unassigned')
+                        .order('id', { ascending: true })
+                );
 
                 if (dbStockAtLocation && dbStockAtLocation.length > 0) {
                     const itemsToInsert = dbStockAtLocation.map(item => ({
@@ -1584,14 +2078,19 @@ const StockTakePage = ({
                         status: 'PENDING'
                     }));
 
-                    const { data: insertedItems, error: insertError } = await supabase
-                        .from('stock_take_items')
-                        .insert(itemsToInsert)
-                        .select('*, stock_items(id, name, barcode, purchase_price, description, location, assigned_to)');
+                    for (let i = 0; i < itemsToInsert.length; i += SUPABASE_INSERT_CHUNK_SIZE) {
+                        const chunk = itemsToInsert.slice(i, i + SUPABASE_INSERT_CHUNK_SIZE);
+                        const { data: insertedChunk, error: insertError } = await supabase
+                            .from('stock_take_items')
+                            .insert(chunk)
+                            .select('*, stock_items(id, name, barcode, purchase_price, description, location, assigned_to, created_at)');
 
-                    if (insertError) throw insertError;
-                    takeItemsForProduct = insertedItems || [];
-                    newItemsInserted = insertedItems || [];
+                        if (insertError) throw insertError;
+                        if (insertedChunk) {
+                            takeItemsForProduct.push(...insertedChunk);
+                            newItemsInserted.push(...insertedChunk);
+                        }
+                    }
                 } else {
                     // 0 items currently in stock at this location: Create a physical item in stock_items and add to count
                     const { data: newStockRow, error: stockCreateError } = await supabase
@@ -1811,6 +2310,33 @@ const StockTakePage = ({
             return false;
         });
     }, [itemTypes, supplierPartNumbers, rangeItemSearchQuery]);
+
+    // Filtered item types for New / Unrecognised Serial Modal
+    const filteredNewSerialItemTypes = useMemo(() => {
+        const q = newSerialSearchQuery.trim().toLowerCase();
+        const filtered = !q
+            ? [...itemTypes]
+            : itemTypes.filter(it => {
+                if (it.name && it.name.toLowerCase().includes(q)) return true;
+                if (it.category && it.category.toLowerCase().includes(q)) return true;
+                if (it.barcode && String(it.barcode).toLowerCase().includes(q)) return true;
+                if (Array.isArray(supplierPartNumbers)) {
+                    return supplierPartNumbers.some(sp =>
+                        ((it.id != null && sp.item_type_id === it.id) || sp.item_name === it.name || sp.item_types?.name === it.name) &&
+                        ((sp.part_number && String(sp.part_number).toLowerCase().includes(q)) ||
+                         (sp.barcode && String(sp.barcode).toLowerCase().includes(q)))
+                    );
+                }
+                return false;
+            });
+        // Surface unique/serialized/meter products first when assigning unknown serials
+        return filtered.sort((a, b) => {
+            const aUnique = !!(a.is_unique || (a.category && a.category.toLowerCase().includes('meter')) || (a.name && a.name.toLowerCase().includes('meter')));
+            const bUnique = !!(b.is_unique || (b.category && b.category.toLowerCase().includes('meter')) || (b.name && b.name.toLowerCase().includes('meter')));
+            if (aUnique !== bUnique) return aUnique ? -1 : 1;
+            return String(a.name || '').localeCompare(String(b.name || ''));
+        });
+    }, [itemTypes, supplierPartNumbers, newSerialSearchQuery]);
 
     // Meta for currently selected item type in Range Count Modal
     const selectedRangeProductMeta = useMemo(() => {
@@ -2246,12 +2772,13 @@ const StockTakePage = ({
                 }
             }
 
-            // Insert new stock items in batch if any were missing from stock_items
+            // Insert new stock items in chunked batches if any were missing from stock_items
             const newlyCreatedIds = new Set();
-            if (newStockItemsToCreate.length > 0) {
+            for (let i = 0; i < newStockItemsToCreate.length; i += SUPABASE_INSERT_CHUNK_SIZE) {
+                const chunk = newStockItemsToCreate.slice(i, i + SUPABASE_INSERT_CHUNK_SIZE);
                 const { data: createdItems, error: createError } = await supabase
                     .from('stock_items')
-                    .insert(newStockItemsToCreate)
+                    .insert(chunk)
                     .select();
 
                 if (createError) throw createError;
@@ -2301,27 +2828,33 @@ const StockTakePage = ({
                 }
             }
 
-            // Insert new stock_take_items
+            // Insert new stock_take_items in chunked batches
             let insertedTakeItems = [];
-            if (takeItemsToInsert.length > 0) {
+            for (let i = 0; i < takeItemsToInsert.length; i += SUPABASE_INSERT_CHUNK_SIZE) {
+                const chunk = takeItemsToInsert.slice(i, i + SUPABASE_INSERT_CHUNK_SIZE);
                 const { data: inserted, error: takeInsertError } = await supabase
                     .from('stock_take_items')
-                    .insert(takeItemsToInsert)
+                    .insert(chunk)
                     .select('*, stock_items(id, name, barcode, purchase_price, description, location, assigned_to, created_at)');
 
                 if (takeInsertError) throw takeInsertError;
-                insertedTakeItems = (inserted || []).map(row => ({
-                    ...row,
-                    stock_items: row.stock_items || resolvedByItemId.get(row.item_id)
-                }));
+                if (inserted) {
+                    inserted.forEach(row => {
+                        insertedTakeItems.push({
+                            ...row,
+                            stock_items: row.stock_items || resolvedByItemId.get(row.item_id)
+                        });
+                    });
+                }
             }
 
-            // Update existing stock_take_items to counted_quantity = 1, status = 'COUNTED'
-            if (takeItemIdsToUpdate.length > 0) {
+            // Update existing stock_take_items to counted_quantity = 1, status = 'COUNTED' (chunked)
+            for (let i = 0; i < takeItemIdsToUpdate.length; i += SUPABASE_IN_CHUNK_SIZE) {
+                const chunk = takeItemIdsToUpdate.slice(i, i + SUPABASE_IN_CHUNK_SIZE);
                 const { error: takeUpdateError } = await supabase
                     .from('stock_take_items')
                     .update({ counted_quantity: 1, status: 'COUNTED' })
-                    .in('id', takeItemIdsToUpdate);
+                    .in('id', chunk);
 
                 if (takeUpdateError) throw takeUpdateError;
             }
@@ -2402,7 +2935,7 @@ const StockTakePage = ({
             if (e.key === 'Enter') {
                 if (barcodeBuffer.length > 2) {
                     e.preventDefault();
-                    if (isQuantityModalOpenRef.current) {
+                    if (isQuantityModalOpenRef.current || isNewSerialModalOpenRef.current) {
                         barcodeBuffer = '';
                         return;
                     }
@@ -2576,8 +3109,55 @@ const StockTakePage = ({
 
                                 <ClipboardCheckIcon className="w-16 h-16 text-zinc-400 mb-4" />
                                 <p className="text-xl font-medium text-zinc-800 dark:text-zinc-200 mb-2">Bluetooth Scanner Ready</p>
-                                <p className="text-zinc-500 max-w-sm text-center mb-6">Simply scan barcodes with your connected bluetooth scanner. The system is listening in the background.</p>
+                                <p className="text-zinc-500 max-w-sm text-center mb-5">Simply scan barcodes with your connected bluetooth scanner, or enter a Serial / Barcode below.</p>
                                 
+                                {newSerialProductLock && (() => {
+                                    const lockedMeta = itemTypesMap[newSerialProductLock.itemTypeName] || {};
+                                    const isLockedUnique = !!(lockedMeta.is_unique || (lockedMeta.category && lockedMeta.category.toLowerCase().includes('meter')) || (newSerialProductLock.itemTypeName && newSerialProductLock.itemTypeName.toLowerCase().includes('meter')));
+                                    return (
+                                    <div className="w-full max-w-lg mb-4 px-3.5 py-2.5 bg-purple-50 dark:bg-purple-950/40 border border-purple-200 dark:border-purple-800 rounded-lg text-xs text-purple-900 dark:text-purple-200 flex items-center justify-between gap-3 text-left">
+                                        <div>
+                                            <span className="font-bold">Quick-Add Product Locked:</span> Any unrecognised {isLockedUnique ? 'serial' : 'barcode'} scanned will be added &amp; counted as{' '}
+                                            <strong>{newSerialProductLock.itemTypeName}</strong>
+                                            {newSerialProductLock.partNumber ? ` (Part #: ${newSerialProductLock.partNumber})` : ''}.
+                                        </div>
+                                        <button
+                                            type="button"
+                                            onClick={() => setNewSerialProductLock(null)}
+                                            className="shrink-0 px-2.5 py-1 bg-white dark:bg-zinc-800 text-purple-700 dark:text-purple-300 border border-purple-300 dark:border-purple-700 rounded font-semibold hover:bg-purple-100 dark:hover:bg-purple-900/50"
+                                        >
+                                            Clear
+                                        </button>
+                                    </div>
+                                    );
+                                })()}
+
+                                <form
+                                    onSubmit={(e) => {
+                                        e.preventDefault();
+                                        const val = manualScanInput.trim();
+                                        if (!val) return;
+                                        setManualScanInput('');
+                                        handleScan(val);
+                                    }}
+                                    className="w-full max-w-md flex items-center gap-2 mb-5"
+                                >
+                                    <input
+                                        type="text"
+                                        value={manualScanInput}
+                                        onChange={(e) => setManualScanInput(e.target.value)}
+                                        placeholder="Type or scan Serial / Barcode / Part #..."
+                                        className={`${formInputStyle} text-sm font-mono flex-1`}
+                                    />
+                                    <button
+                                        type="submit"
+                                        disabled={!manualScanInput.trim()}
+                                        className="px-4 py-2 bg-blue-600 text-white rounded-md text-sm font-medium hover:bg-blue-700 disabled:bg-blue-300 dark:disabled:bg-blue-900/40 shrink-0"
+                                    >
+                                        Scan / Add
+                                    </button>
+                                </form>
+
                                 <div className="flex items-center space-x-2 text-sm text-blue-600 dark:text-blue-400">
                                     <span className="relative flex h-3 w-3">
                                       <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75"></span>
@@ -3050,7 +3630,7 @@ const StockTakePage = ({
                                                         <tr>
                                                             <th className="w-8 px-3 py-3"></th>
                                                             <th className="px-4 py-3 text-left text-xs font-medium text-zinc-500 uppercase tracking-wider">Item Type</th>
-                                                            <th className="px-4 py-3 text-left text-xs font-medium text-zinc-500 uppercase tracking-wider">Barcode / Serials</th>
+                                                            <th className="px-4 py-3 text-left text-xs font-medium text-zinc-500 uppercase tracking-wider">Serials / Barcode</th>
                                                             <th className="px-4 py-3 text-left text-xs font-medium text-zinc-500 uppercase tracking-wider">Price</th>
                                                             <th className="px-4 py-3 text-left text-xs font-medium text-zinc-500 uppercase tracking-wider">Expected</th>
                                                             <th className="px-4 py-3 text-left text-xs font-medium text-zinc-500 uppercase tracking-wider">Counted</th>
@@ -3627,7 +4207,7 @@ const StockTakePage = ({
                                                 <tr>
                                                     <th className="w-8 px-3 py-3"></th>
                                                     <th className="px-4 py-3 text-left text-xs font-medium text-zinc-500 uppercase tracking-wider">Item Type</th>
-                                                    <th className="px-4 py-3 text-left text-xs font-medium text-zinc-500 uppercase tracking-wider">Barcode / Serials</th>
+                                                    <th className="px-4 py-3 text-left text-xs font-medium text-zinc-500 uppercase tracking-wider">Serials / Barcode</th>
                                                     <th className="px-4 py-3 text-left text-xs font-medium text-zinc-500 uppercase tracking-wider">Price</th>
                                                     <th className="px-4 py-3 text-left text-xs font-medium text-zinc-500 uppercase tracking-wider">Expected</th>
                                                     <th className="px-4 py-3 text-left text-xs font-medium text-zinc-500 uppercase tracking-wider">Counted</th>
@@ -4472,6 +5052,183 @@ const StockTakePage = ({
                                 : `Count ${rangeCountProcessingResult.count || 0} Units${rangeCountProcessingResult.inventoryStats?.returnedCount > 0 ? ` (${rangeCountProcessingResult.inventoryStats.returnedCount} Return to Stock)` : ''}${selectedRangeProductMeta?.partNumber ? ` (PN: ${selectedRangeProductMeta.partNumber})` : ''}`}
                         </button>
                     </div>
+                </form>
+            </Modal>
+
+            {/* New / Unrecognised Serial / Barcode Assignment Modal */}
+            <Modal
+                isOpen={isNewSerialModalOpen}
+                onClose={() => {
+                    setIsNewSerialModalOpen(false);
+                    setNewSerialError('');
+                }}
+                title="New / Unrecognised Serial / Barcode Scanned"
+                maxWidth="max-w-lg"
+            >
+                <form onSubmit={handleNewSerialSubmit} className="space-y-4">
+                    <div className="p-3 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-lg text-xs text-amber-900 dark:text-amber-200">
+                        This Serial / Barcode is not currently on the system. Select the product it belongs to so it is counted now and added to{' '}
+                        <strong>{activeStockTake?.location || 'storehouse'}</strong> stock when you finalise this stock take.
+                    </div>
+
+                    <div>
+                        <label htmlFor="new-serial-input" className="block text-xs font-semibold text-zinc-700 dark:text-zinc-300 mb-1">
+                            Scanned Serial / Barcode
+                        </label>
+                        <input
+                            id="new-serial-input"
+                            type="text"
+                            value={newSerialInput}
+                            onChange={(e) => setNewSerialInput(e.target.value)}
+                            className={`${formInputStyle} font-mono text-sm`}
+                            required
+                        />
+                    </div>
+
+                    <div className="space-y-2">
+                        <label htmlFor="new-serial-search" className="block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                            Assign to Product
+                        </label>
+                        <div className="relative">
+                            <SearchIcon className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400 pointer-events-none" />
+                            <input
+                                id="new-serial-search"
+                                type="text"
+                                value={newSerialSearchQuery}
+                                onChange={(e) => setNewSerialSearchQuery(e.target.value)}
+                                placeholder="Search by product name or part number (e.g. 314103)..."
+                                className={`${formInputStyle} pl-9 text-sm`}
+                                autoFocus
+                            />
+                            {newSerialSearchQuery && (
+                                <button
+                                    type="button"
+                                    onClick={() => setNewSerialSearchQuery('')}
+                                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-600 text-sm p-0.5"
+                                >
+                                    &times;
+                                </button>
+                            )}
+                        </div>
+
+                        <select
+                            id="new-serial-product-select"
+                            value={newSerialSelectedType}
+                            onChange={(e) => {
+                                const name = e.target.value;
+                                const selectedIt = itemTypes.find(t => t.name === name);
+                                const sp = supplierPartNumbers?.find(p => (selectedIt?.id != null && p.item_type_id === selectedIt.id) || p.item_name === name || p.item_types?.name === name);
+                                setNewSerialSelectedType(name);
+                                setNewSerialSelectedPartNumber(sp?.part_number || '');
+                            }}
+                            className={formInputStyle}
+                            required
+                        >
+                            <option value="">-- Select Product Type --</option>
+                            {filteredNewSerialItemTypes.map(it => {
+                                const partInfo = supplierPartNumbers?.find(sp => (it.id != null && sp.item_type_id === it.id) || sp.item_name === it.name || sp.item_types?.name === it.name);
+                                const partNum = partInfo?.part_number ? ` [Part #: ${partInfo.part_number}]` : '';
+                                const isUnique = !!(it.is_unique || (it.category && it.category.toLowerCase().includes('meter')) || (it.name && it.name.toLowerCase().includes('meter')));
+                                return (
+                                    <option key={it.id || it.name} value={it.name}>
+                                        {it.name}{partNum} {isUnique ? '[Unique]' : '[Bulk]'}
+                                    </option>
+                                );
+                            })}
+                        </select>
+                        {filteredNewSerialItemTypes.length === 0 && newSerialSearchQuery && (
+                            <p className="text-xs text-amber-600 dark:text-amber-400">
+                                No products matched "{newSerialSearchQuery}".
+                            </p>
+                        )}
+                    </div>
+
+                    <label className="flex items-start gap-2.5 p-2.5 rounded-lg bg-zinc-50 dark:bg-zinc-900/50 border border-zinc-200 dark:border-zinc-700 cursor-pointer text-xs text-zinc-700 dark:text-zinc-300">
+                        <input
+                            type="checkbox"
+                            checked={newSerialRememberProduct}
+                            onChange={(e) => setNewSerialRememberProduct(e.target.checked)}
+                            className="mt-0.5 rounded border-zinc-300 text-blue-600 focus:ring-blue-500"
+                        />
+                        <span>
+                            <strong>Keep this product selected</strong> for any other unrecognised Serials / Barcodes scanned in this session (ideal when scanning multiple new items of the same product).
+                        </span>
+                    </label>
+
+                    {newSerialError && (
+                        <div className="p-2.5 bg-red-50 dark:bg-red-900/20 text-red-700 dark:text-red-300 rounded-md text-xs border border-red-200 dark:border-red-800">
+                            {newSerialError}
+                        </div>
+                    )}
+
+                    {(() => {
+                        const selectedMeta = newSerialSelectedType ? (itemTypesMap[newSerialSelectedType] || {}) : null;
+                        const isSelUnique = Boolean(
+                            selectedMeta && (
+                                selectedMeta.is_unique ||
+                                (selectedMeta.category && selectedMeta.category.toLowerCase().includes('meter')) ||
+                                newSerialSelectedType.toLowerCase().includes('meter')
+                            )
+                        );
+                        return (
+                            <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-zinc-200 dark:border-zinc-700">
+                                <div className="flex items-center gap-2">
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            if (logUnrecognizedBarcode && newSerialInput.trim()) {
+                                                logUnrecognizedBarcode(newSerialInput.trim());
+                                            }
+                                            setIsNewSerialModalOpen(false);
+                                            setNewSerialError('');
+                                        }}
+                                        className="px-3 py-1.5 text-xs font-medium text-zinc-600 dark:text-zinc-300 bg-zinc-100 dark:bg-zinc-700 hover:bg-zinc-200 dark:hover:bg-zinc-600 rounded-md"
+                                    >
+                                        Dismiss &amp; Log Unrecognised
+                                    </button>
+                                    {(!newSerialSelectedType || isSelUnique) && (
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                const serial = newSerialInput.trim();
+                                                const preType = newSerialSelectedType;
+                                                const prePart = newSerialSelectedPartNumber;
+                                                setIsNewSerialModalOpen(false);
+                                                setNewSerialError('');
+                                                setRangeCountError('');
+                                                setRangeCountDetails({
+                                                    firstSerial: serial,
+                                                    lastSerial: '',
+                                                    quantityCount: '',
+                                                    selectedItemType: preType,
+                                                    selectedPartNumber: prePart
+                                                });
+                                                setRangeItemSearchQuery(preType || '');
+                                                setIsRangeCountModalOpen(true);
+                                            }}
+                                            className="px-3 py-1.5 text-xs font-medium text-purple-700 dark:text-purple-300 bg-purple-50 dark:bg-purple-900/40 hover:bg-purple-100 dark:hover:bg-purple-900/60 border border-purple-200 dark:border-purple-800 rounded-md"
+                                        >
+                                            Use Range Count
+                                        </button>
+                                    )}
+                                </div>
+                                <button
+                                    type="submit"
+                                    disabled={newSerialSubmitting || !newSerialSelectedType || !newSerialInput.trim()}
+                                    className="px-4 py-2 bg-blue-600 text-white rounded-md text-sm font-semibold hover:bg-blue-700 disabled:bg-blue-300 dark:disabled:bg-blue-900/40 flex items-center"
+                                >
+                                    {newSerialSubmitting ? <Spinner className="w-4 h-4 mr-2" /> : null}
+                                    {newSerialSubmitting
+                                        ? 'Adding...'
+                                        : !newSerialSelectedType
+                                            ? 'Add & Count Serial / Barcode'
+                                            : isSelUnique
+                                                ? 'Add & Count Serial'
+                                                : 'Add & Count Barcode'}
+                                </button>
+                            </div>
+                        );
+                    })()}
                 </form>
             </Modal>
         </Page>

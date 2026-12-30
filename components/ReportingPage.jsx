@@ -66,15 +66,21 @@ const StatCard = ({ title, badge, value, icon, colorClass, subtitle }) => (
   </div>
 );
 
-// Helper to detect if serial numbers form a consecutive sequence
-const formatSerialRangeDisplay = (serials) => {
-  if (!serials || serials.length === 0) return '';
-  if (serials.length === 1) return serials[0];
-  if (serials.length <= 3) return serials.join(', ');
-  
-  const first = serials[0];
-  const last = serials[serials.length - 1];
-  return `${first} ... ${last} (${serials.length} serials)`;
+// Helper to detect if serial numbers or barcodes form a range/group
+const formatSerialRangeDisplay = (codes, isUnique = true) => {
+  if (!codes || codes.length === 0) return '';
+  if (!isUnique) {
+    const distinct = Array.from(new Set(codes));
+    if (distinct.length === 1) return distinct[0];
+    if (distinct.length <= 3) return distinct.join(', ');
+    return `${distinct[0]} ... ${distinct[distinct.length - 1]}`;
+  }
+  if (codes.length === 1) return codes[0];
+  if (codes.length <= 3) return codes.join(', ');
+
+  const first = codes[0];
+  const last = codes[codes.length - 1];
+  return `${first} ... ${last} (${codes.length} serials)`;
 };
 
 export const ReportingPage = ({
@@ -142,6 +148,8 @@ export const ReportingPage = ({
   const [uniqueOnlyFilter, setUniqueOnlyFilter] = useState('ALL'); // 'ALL', 'UNIQUE_ONLY', 'BULK_ONLY'
   const [textSearch, setTextSearch] = useState('');
   const [isFilterCollapsed, setIsFilterCollapsed] = useState(true); // Collapsed by default
+  const [movementsPage, setMovementsPage] = useState(1);
+  const MOVEMENTS_PAGE_SIZE = 50;
 
   const activeFiltersCount = useMemo(() => {
     let count = 0;
@@ -517,6 +525,7 @@ export const ReportingPage = ({
           .gte('created_at', new Date(filters.startDate).toISOString())
           .lte('created_at', new Date(`${filters.endDate}T23:59:59.999Z`).toISOString())
           .order('created_at', { ascending: false })
+          .order('id', { ascending: true })
           .range(from, from + pageSize - 1);
 
         if (filters.itemName && filters.itemName !== 'All') {
@@ -816,6 +825,22 @@ export const ReportingPage = ({
 
     return Object.values(groups).sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
   }, [filteredReportData, isUniqueItem, getMovementPartInfo]);
+
+  useEffect(() => {
+    setMovementsPage(1);
+  }, [filters, movementTypeFilter, uniqueOnlyFilter, textSearch, reportData]);
+
+  const totalMovementsPages = useMemo(() => {
+    if (!groupedReportData || groupedReportData.length === 0) return 1;
+    return Math.ceil(groupedReportData.length / MOVEMENTS_PAGE_SIZE);
+  }, [groupedReportData]);
+
+  const paginatedGroupedReportData = useMemo(() => {
+    if (!groupedReportData) return [];
+    const safePage = Math.min(movementsPage, totalMovementsPages);
+    const start = (safePage - 1) * MOVEMENTS_PAGE_SIZE;
+    return groupedReportData.slice(start, start + MOVEMENTS_PAGE_SIZE);
+  }, [groupedReportData, movementsPage, totalMovementsPages]);
 
   // --- Assigned Stock by Team Data ---
   const assignedStockData = useMemo(() => {
@@ -1205,7 +1230,7 @@ export const ReportingPage = ({
         "Supplier Part Number",
         "Supplier",
         "Is Meter / Unique",
-        "Serial Number / Barcode",
+        "Serial / Barcode",
         "Movement Type",
         "From Location",
         "To Location",
@@ -1338,7 +1363,7 @@ export const ReportingPage = ({
       doc.text(headerText, 14, 25);
       doc.text(`Generated: ${new Date().toLocaleString()} | Total Sign Ins: ${reportSummary.totalIn} | Total Sign Outs: ${reportSummary.totalOut} | Net Change: ${reportSummary.netChange > 0 ? '+' : ''}${reportSummary.netChange} | Unique Meter Events: ${reportSummary.uniqueCount}`, 14, 30);
 
-      const tableColumn = ["Date & Time", "Item Name", "Supplier Part #", "Qty", "Type", "Serial Numbers / Barcodes", "From", "To", "User"];
+      const tableColumn = ["Date & Time", "Item Name", "Supplier Part #", "Qty", "Type", "Serials / Barcode", "From", "To", "User"];
       const tableRows = [];
 
       groupedReportData.forEach(move => {
@@ -1349,7 +1374,10 @@ export const ReportingPage = ({
           if (move.isUnique) {
             serialsDisplay = move.barcodes.slice(0, 4).join(', ') + (move.barcodes.length > 4 ? ` (+${move.barcodes.length - 4} more)` : '');
           } else {
-            serialsDisplay = `${move.barcodes[0]} (${move.barcodes.length} scans)`;
+            const distinct = Array.from(new Set(move.barcodes));
+            serialsDisplay = distinct.length === 1
+              ? distinct[0]
+              : distinct.slice(0, 3).join(', ') + (distinct.length > 3 ? ` (+${distinct.length - 3} more)` : '');
           }
         }
 
@@ -1502,7 +1530,7 @@ export const ReportingPage = ({
                       <div>
                         <div className="font-semibold text-zinc-900 dark:text-white">Export CSV</div>
                         <div className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5">
-                          Download spreadsheet with all serials & parts
+                          Download spreadsheet with all serials, barcodes & parts
                         </div>
                       </div>
                     </button>
@@ -2005,7 +2033,7 @@ export const ReportingPage = ({
                   )}
                 </h3>
                 <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
-                  Showing {groupedReportData ? groupedReportData.length : 0} grouped movement events ({filteredReportData ? filteredReportData.length : 0} individual items/serials)
+                  Showing {groupedReportData ? groupedReportData.length : 0} grouped movement events ({filteredReportData ? filteredReportData.length : 0} individual items)
                 </p>
               </div>
 
@@ -2073,7 +2101,7 @@ export const ReportingPage = ({
                 {/* Mobile View: Cards */}
                 {movementsMobileViewMode === 'cards' && (
                   <div className="md:hidden divide-y divide-zinc-200 dark:divide-zinc-700">
-                    {groupedReportData.map(move => (
+                    {paginatedGroupedReportData.map(move => (
                       <div key={move.id} className="p-4 space-y-2">
                         <div className="flex justify-between items-start gap-2">
                           <div className="min-w-0 flex-1">
@@ -2119,7 +2147,7 @@ export const ReportingPage = ({
                                 move.barcodes.length === 1 ? (
                                   <span>SN: {move.barcodes[0]}</span>
                                 ) : (
-                                  <span>{formatSerialRangeDisplay(move.barcodes)}</span>
+                                  <span>{formatSerialRangeDisplay(move.barcodes, move.isUnique)}</span>
                                 )
                               ) : (
                                 <span>Barcode: {move.barcodes[0]}</span>
@@ -2159,7 +2187,7 @@ export const ReportingPage = ({
                 )}
 
                 {/* Table View (Desktop default, mobile selectable) */}
-                <div className={`${movementsMobileViewMode === 'cards' ? 'hidden md:block' : 'block'} overflow-x-auto w-full scrollbar-thin`}>
+                <div className={`${movementsMobileViewMode === 'cards' ? 'hidden md:block' : 'block'} overflow-x-auto max-h-[70vh] overflow-y-auto w-full scrollbar-thin`}>
                   {movementsMobileViewMode === 'table' && (
                     <div className="md:hidden px-4 py-2 bg-blue-50/60 dark:bg-blue-950/30 border-b border-blue-200/50 dark:border-blue-800/40 flex items-center justify-between text-[11px] text-blue-900 dark:text-blue-200">
                       <span className="flex items-center gap-1 font-medium">
@@ -2171,46 +2199,52 @@ export const ReportingPage = ({
                       </span>
                     </div>
                   )}
-                  <table className="min-w-[950px] w-full divide-y divide-zinc-200 dark:divide-zinc-700">
-                    <thead className="bg-zinc-50 dark:bg-zinc-800">
+                  <table className="w-full divide-y divide-zinc-200 dark:divide-zinc-700">
+                    <thead className="bg-zinc-50 dark:bg-zinc-800 sticky top-0 z-10 shadow-2xs">
                       <tr>
-                        <th scope="col" className="px-4 py-3 text-left text-xs font-medium text-zinc-500 dark:text-zinc-400 uppercase tracking-wider">Date & Time</th>
-                        <th scope="col" className="px-4 py-3 text-left text-xs font-medium text-zinc-500 dark:text-zinc-400 uppercase tracking-wider">Item Name</th>
-                        <th scope="col" className="px-4 py-3 text-left text-xs font-medium text-zinc-500 dark:text-zinc-400 uppercase tracking-wider">Supplier Part #</th>
-                        <th scope="col" className="px-3 py-3 text-left text-xs font-medium text-zinc-500 dark:text-zinc-400 uppercase tracking-wider">Type</th>
-                        <th scope="col" className="px-3 py-3 text-left text-xs font-medium text-zinc-500 dark:text-zinc-400 uppercase tracking-wider">Qty</th>
-                        <th scope="col" className="px-4 py-3 text-left text-xs font-medium text-zinc-500 dark:text-zinc-400 uppercase tracking-wider">Serial Numbers / Barcodes</th>
-                        <th scope="col" className="px-4 py-3 text-left text-xs font-medium text-zinc-500 dark:text-zinc-400 uppercase tracking-wider">From</th>
-                        <th scope="col" className="px-4 py-3 text-left text-xs font-medium text-zinc-500 dark:text-zinc-400 uppercase tracking-wider">To</th>
-                        <th scope="col" className="px-4 py-3 text-left text-xs font-medium text-zinc-500 dark:text-zinc-400 uppercase tracking-wider">User</th>
+                        <th scope="col" className="px-3 py-3 text-left text-xs font-medium text-zinc-500 dark:text-zinc-400 uppercase tracking-wider whitespace-nowrap">Date & Time</th>
+                        <th scope="col" className="px-3 py-3 text-left text-xs font-medium text-zinc-500 dark:text-zinc-400 uppercase tracking-wider">Item Name</th>
+                        <th scope="col" className="px-3 py-3 text-left text-xs font-medium text-zinc-500 dark:text-zinc-400 uppercase tracking-wider whitespace-nowrap">Supplier Part #</th>
+                        <th scope="col" className="px-2.5 py-3 text-left text-xs font-medium text-zinc-500 dark:text-zinc-400 uppercase tracking-wider whitespace-nowrap">Type</th>
+                        <th scope="col" className="px-2.5 py-3 text-left text-xs font-medium text-zinc-500 dark:text-zinc-400 uppercase tracking-wider whitespace-nowrap">Qty</th>
+                        <th scope="col" className="px-3 py-3 text-left text-xs font-medium text-zinc-500 dark:text-zinc-400 uppercase tracking-wider">Serials / Barcode</th>
+                        <th scope="col" className="px-3 py-3 text-left text-xs font-medium text-zinc-500 dark:text-zinc-400 uppercase tracking-wider">From</th>
+                        <th scope="col" className="px-3 py-3 text-left text-xs font-medium text-zinc-500 dark:text-zinc-400 uppercase tracking-wider">To</th>
+                        <th scope="col" className="px-3 py-3 text-left text-xs font-medium text-zinc-500 dark:text-zinc-400 uppercase tracking-wider">User</th>
                       </tr>
                     </thead>
-                    <tbody className="bg-white dark:bg-zinc-800/40 divide-y divide-zinc-200 dark:border-zinc-700">
-                      {groupedReportData.map(move => (
+                    <tbody className="bg-white dark:bg-zinc-800/40 divide-y divide-zinc-200 dark:divide-zinc-700">
+                      {paginatedGroupedReportData.map(move => (
                         <tr key={move.id} className="hover:bg-zinc-50 dark:hover:bg-zinc-700/30 transition-colors">
-                          <td className="px-4 py-3.5 whitespace-nowrap text-xs text-zinc-500 dark:text-zinc-400">
+                          <td className="px-3 py-3 whitespace-nowrap text-xs text-zinc-500 dark:text-zinc-400">
                             {new Date(move.created_at).toLocaleString()}
                           </td>
 
-                          <td className="px-4 py-3.5">
-                            <div className="flex items-center gap-2">
-                              <span className="text-sm font-medium text-zinc-900 dark:text-zinc-100">{move.item_name}</span>
+                          <td className="px-3 py-3 min-w-[160px] max-w-[240px]">
+                            <div className="flex items-start gap-1.5 flex-wrap">
+                              <span className="text-sm font-medium text-zinc-900 dark:text-zinc-100 break-words">{move.item_name}</span>
                               {move.isUnique && (
-                                <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-blue-100 text-blue-800 dark:bg-blue-900/60 dark:text-blue-300">
+                                <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-blue-100 text-blue-800 dark:bg-blue-900/60 dark:text-blue-300 shrink-0">
                                   Meter
                                 </span>
                               )}
                             </div>
                           </td>
 
-                          <td className="px-4 py-3.5 whitespace-nowrap text-xs">
+                          <td className="px-3 py-3 max-w-[150px] text-xs">
                             {move.partNumber ? (
-                              <div className="flex flex-col">
-                                <span className="font-mono font-semibold text-blue-700 dark:text-blue-300">
+                              <div className="flex flex-col min-w-0">
+                                <span
+                                  className="font-mono font-semibold text-blue-700 dark:text-blue-300 truncate block"
+                                  title={move.partNumber}
+                                >
                                   {move.partNumber}
                                 </span>
                                 {move.supplierName && (
-                                  <span className="text-[10px] text-zinc-400">
+                                  <span
+                                    className="text-[10px] text-zinc-400 truncate block"
+                                    title={move.supplierName}
+                                  >
                                     {move.supplierName}
                                   </span>
                                 )}
@@ -2220,8 +2254,8 @@ export const ReportingPage = ({
                             )}
                           </td>
 
-                          <td className="px-3 py-3.5 whitespace-nowrap">
-                            <span className={`px-2.5 py-0.5 inline-flex items-center text-xs leading-5 font-semibold rounded-full whitespace-nowrap shrink-0 ${
+                          <td className="px-2.5 py-3 whitespace-nowrap">
+                            <span className={`px-2 py-0.5 inline-flex items-center text-xs leading-5 font-semibold rounded-full whitespace-nowrap shrink-0 ${
                               move.movement_type === 'IN'
                                 ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/60 dark:text-emerald-300'
                                 : 'bg-amber-100 text-amber-800 dark:bg-amber-900/60 dark:text-amber-300'
@@ -2230,16 +2264,18 @@ export const ReportingPage = ({
                             </span>
                           </td>
 
-                          <td className="px-3 py-3.5 whitespace-nowrap text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                          <td className="px-2.5 py-3 whitespace-nowrap text-sm font-semibold text-zinc-900 dark:text-zinc-100">
                             {move.quantity}
                           </td>
 
-                          <td className="px-4 py-3.5">
+                          <td className="px-3 py-3 max-w-[210px]">
                             {move.barcodes.length === 0 ? (
                               <span className="text-xs text-zinc-400">None</span>
                             ) : move.barcodes.length === 1 ? (
-                              <div className="flex items-center gap-2">
-                                <span className="text-xs font-mono text-zinc-700 dark:text-zinc-300">{move.barcodes[0]}</span>
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="text-xs font-mono text-zinc-700 dark:text-zinc-300 truncate" title={move.barcodes[0]}>
+                                  {move.barcodes[0]}
+                                </span>
                                 {move.isUnique && (
                                   <button
                                     type="button"
@@ -2248,7 +2284,7 @@ export const ReportingPage = ({
                                       setAuditSearchQuery(move.barcodes[0]);
                                       handlePerformSerialAudit(move.barcodes[0]);
                                     }}
-                                    className="text-[11px] text-blue-600 hover:text-blue-700 dark:text-blue-400 underline"
+                                    className="text-[11px] text-blue-600 hover:text-blue-700 dark:text-blue-400 underline shrink-0"
                                     title="View lifecycle audit trail for this unique serial"
                                   >
                                     Audit
@@ -2256,9 +2292,12 @@ export const ReportingPage = ({
                                 )}
                               </div>
                             ) : (
-                              <div className="flex items-center gap-2">
-                                <span className="text-xs font-mono text-zinc-600 dark:text-zinc-400">
-                                  {formatSerialRangeDisplay(move.barcodes)}
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span
+                                  className={`text-xs font-mono truncate ${!move.isUnique ? 'text-zinc-700 dark:text-zinc-300' : 'text-zinc-600 dark:text-zinc-400'}`}
+                                  title={formatSerialRangeDisplay(move.barcodes, move.isUnique)}
+                                >
+                                  {formatSerialRangeDisplay(move.barcodes, move.isUnique)}
                                 </span>
                                 {move.isUnique && (
                                   <button
@@ -2267,7 +2306,7 @@ export const ReportingPage = ({
                                       setViewSerialsModalData(move);
                                       setSerialSearchTerm('');
                                     }}
-                                    className="px-2 py-0.5 text-xs font-medium rounded bg-blue-50 hover:bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300 transition-colors"
+                                    className="px-2 py-0.5 text-xs font-medium rounded bg-blue-50 hover:bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300 transition-colors shrink-0"
                                   >
                                     View All ({move.barcodes.length})
                                   </button>
@@ -2276,22 +2315,65 @@ export const ReportingPage = ({
                             )}
                           </td>
 
-                          <td className="px-4 py-3.5 whitespace-nowrap text-xs text-zinc-600 dark:text-zinc-300 font-medium">
-                            {move.location_from}
+                          <td className="px-3 py-3 max-w-[130px] text-xs text-zinc-600 dark:text-zinc-300 font-medium">
+                            <span className="truncate block" title={move.location_from || ''}>
+                              {move.location_from || '—'}
+                            </span>
                           </td>
 
-                          <td className="px-4 py-3.5 whitespace-nowrap text-xs text-zinc-600 dark:text-zinc-300 font-medium">
-                            {move.location_to}
+                          <td className="px-3 py-3 max-w-[130px] text-xs text-zinc-600 dark:text-zinc-300 font-medium">
+                            <span className="truncate block" title={move.location_to || ''}>
+                              {move.location_to || '—'}
+                            </span>
                           </td>
 
-                          <td className="px-4 py-3.5 whitespace-nowrap text-xs text-zinc-500 dark:text-zinc-400">
-                            {formatUsername(move.username)}
+                          <td className="px-3 py-3 max-w-[120px] text-xs text-zinc-500 dark:text-zinc-400">
+                            <span className="truncate block" title={formatUsername(move.username)}>
+                              {formatUsername(move.username)}
+                            </span>
                           </td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
                 </div>
+
+                {totalMovementsPages > 1 && (
+                  <div className="px-4 py-3 border-t border-zinc-200 dark:border-zinc-700 bg-zinc-50/70 dark:bg-zinc-900/40 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                    <span className="text-zinc-500 dark:text-zinc-400">
+                      Showing{' '}
+                      <strong className="text-zinc-800 dark:text-zinc-200">
+                        {((Math.min(movementsPage, totalMovementsPages) - 1) * MOVEMENTS_PAGE_SIZE) + 1}
+                      </strong>
+                      –
+                      <strong className="text-zinc-800 dark:text-zinc-200">
+                        {Math.min(Math.min(movementsPage, totalMovementsPages) * MOVEMENTS_PAGE_SIZE, groupedReportData.length)}
+                      </strong>{' '}
+                      of <strong className="text-zinc-800 dark:text-zinc-200">{groupedReportData.length}</strong> grouped events
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setMovementsPage(p => Math.max(1, p - 1))}
+                        disabled={movementsPage <= 1}
+                        className="px-3 py-1 rounded border border-zinc-300 dark:border-zinc-600 bg-white dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 font-medium hover:bg-zinc-100 dark:hover:bg-zinc-700 disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        Previous
+                      </button>
+                      <span className="font-mono text-zinc-600 dark:text-zinc-300">
+                        Page {Math.min(movementsPage, totalMovementsPages)} / {totalMovementsPages}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setMovementsPage(p => Math.min(totalMovementsPages, p + 1))}
+                        disabled={movementsPage >= totalMovementsPages}
+                        className="px-3 py-1 rounded border border-zinc-300 dark:border-zinc-600 bg-white dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 font-medium hover:bg-zinc-100 dark:hover:bg-zinc-700 disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        Next
+                      </button>
+                    </div>
+                  </div>
+                )}
               </>
             )}
           </div>
@@ -3317,7 +3399,7 @@ export const ReportingPage = ({
             <div className="flex gap-2">
               <input
                 type="text"
-                placeholder="Filter barcode or serial..."
+                placeholder="Filter Serial / Barcode..."
                 value={barcodeSearchModalTerm}
                 onChange={e => setBarcodeSearchModalTerm(e.target.value)}
                 className={formInputStyle}

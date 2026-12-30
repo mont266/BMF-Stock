@@ -568,7 +568,7 @@ const ExternalScannerPage = ({ onScanSuccess, onCancel, persistent = false }) =>
                 <ScanIcon className="w-14 h-14 text-blue-500 mx-auto animate-pulse mb-2" />
                 <h2 className="text-xl font-bold text-zinc-100">Ready to Scan Barcodes</h2>
                 <p className="mt-1 text-xs text-zinc-400 max-w-xs mx-auto">
-                    Use your handheld barcode scanner or type a barcode / serial number below to stage items.
+                    Use your handheld barcode scanner or type a Serial / Barcode below to stage items.
                 </p>
 
                 <form onSubmit={handleSubmit} className="w-full mt-4 flex gap-2">
@@ -579,7 +579,7 @@ const ExternalScannerPage = ({ onScanSuccess, onCancel, persistent = false }) =>
                         autoCorrect="off"
                         autoCapitalize="off"
                         spellCheck="false"
-                        placeholder="Scan or type barcode / serial..."
+                        placeholder="Scan or type Serial / Barcode..."
                         value={manualInput}
                         onChange={(e) => {
                             const val = e.target.value;
@@ -3392,13 +3392,13 @@ const StockManagerApp = ({
             const { barcode: rawBarcode, quantity: quantityStr } = newItem;
             const barcodeCheck = detectConcatenatedBarcode(rawBarcode);
             if (barcodeCheck.kind === 'concatenated_batch') {
-                throw new Error(`Joined serial/barcode detected ("${barcodeCheck.original}" looks like ${barcodeCheck.segments.join(' + ')}). Please enter a single barcode.`);
+                throw new Error(`Joined barcode detected ("${barcodeCheck.original}" looks like ${barcodeCheck.segments.join(' + ')}). Please enter a single barcode.`);
             }
             const cleanBarcode = barcodeCheck.normalized;
             const quantity = parseInt(quantityStr, 10);
 
             if (!cleanBarcode) {
-                throw new Error("Please provide a serial number / barcode.");
+                throw new Error("Please provide a barcode.");
             }
             if (isNaN(quantity) || quantity < 1) {
                 throw new Error("Please enter a valid quantity.");
@@ -3413,7 +3413,7 @@ const StockManagerApp = ({
                     return Boolean(matchType?.is_unique || (matchType?.category || '').toLowerCase() === 'meters');
                 });
                 if (isExistingMeterOrUnique) {
-                    throw new Error(`The serial number / barcode "${cleanBarcode}" is already assigned to an existing unique meter in stock. Duplicate unique serial numbers cannot be added.`);
+                    throw new Error(`The barcode "${cleanBarcode}" is already assigned to an existing unique meter in stock. Duplicate unique serial numbers cannot be added.`);
                 }
             }
 
@@ -3512,7 +3512,7 @@ const StockManagerApp = ({
         } else {
             const barcodeCheck = detectConcatenatedBarcode(newScannedItemDetails.barcode);
             if (barcodeCheck.kind === 'concatenated_batch') {
-                throw new Error(`Joined serial/barcode detected ("${barcodeCheck.original}" looks like ${barcodeCheck.segments.join(' + ')}). Please enter a single barcode.`);
+                throw new Error(`Joined ${isTypeUnique ? 'serial' : 'barcode'} detected ("${barcodeCheck.original}" looks like ${barcodeCheck.segments.join(' + ')}). Please enter a single ${isTypeUnique ? 'serial number' : 'barcode'}.`);
             }
             const cleanScannedBarcode = barcodeCheck.normalized;
             const quantity = parseInt(newScannedItemDetails.quantity, 10);
@@ -3536,7 +3536,7 @@ const StockManagerApp = ({
                         return Boolean(matchType?.is_unique || (matchType?.category || '').toLowerCase() === 'meters');
                     });
                     if (isExistingMeterOrUnique) {
-                        throw new Error(`The serial number / barcode "${cleanScannedBarcode}" is already assigned to a unique meter in stock.`);
+                        throw new Error(`The barcode "${cleanScannedBarcode}" is already assigned to a unique meter in stock.`);
                     }
                 }
             }
@@ -6678,7 +6678,7 @@ const StockManagerApp = ({
   const viewConfig = useMemo(() => ({
       [View.LIST]: { title: `Hi, ${selectedProfile?.name}` },
       [View.ADD_ITEM]: { title: 'Add New Stock' },
-      [View.SCAN]: { title: 'Scan Serial Number' },
+      [View.SCAN]: { title: 'Scan Serial / Barcode' },
       [View.STOCK_TAKE]: { title: 'Stock Take' },
       [View.ADMIN]: { title: 'Admin' },
       [View.ASSIGNMENTS]: { title: 'Log' },
@@ -6924,7 +6924,7 @@ const StockManagerApp = ({
                   </button>
               </div>
               <div className="mt-2 text-center">
-                  <span className="text-[10px] font-medium text-zinc-400 dark:text-zinc-500 tracking-wider">V0.19</span>
+                  <span className="text-[10px] font-medium text-zinc-400 dark:text-zinc-500 tracking-wider">V0.20</span>
               </div>
           </div>
         </aside>
@@ -7815,6 +7815,7 @@ const StockManagerApp = ({
                                         const totalCompanyCount = companyStockByName[name] || items.length;
                                         const locationBreakdown = companyStockByLocationAndName[name] || {};
                                         const itemTypeObj = itemTypes.find(it => it.name === name);
+                                        const isGroupUnique = Boolean(itemTypeObj?.is_unique || (itemTypeObj?.category || '').toLowerCase() === 'meters' || itemTypeObj?.category === StockCategory.METERS);
                                         const typeSupplierParts = supplierPartNumbersByItemTypeName[name] || (itemTypeObj ? (supplierPartNumbersByItemTypeId[itemTypeObj.id] || []) : []);
 
                                         return (
@@ -7939,7 +7940,7 @@ const StockManagerApp = ({
                                                         <table className="min-w-full divide-y divide-zinc-200 dark:divide-zinc-700">
                                                             <thead className="bg-zinc-100 dark:bg-zinc-800">
                                                                 <tr>
-                                                                    <th scope="col" className="px-4 py-2 text-left text-xs font-medium text-zinc-500 dark:text-zinc-400 uppercase tracking-wider">Serial Number</th>
+                                                                    <th scope="col" className="px-4 py-2 text-left text-xs font-medium text-zinc-500 dark:text-zinc-400 uppercase tracking-wider">{isGroupUnique ? 'Serial Number' : 'Barcode'}</th>
                                                                     <th scope="col" className="hidden md:table-cell px-4 py-2 text-left text-xs font-medium text-zinc-500 dark:text-zinc-400 uppercase tracking-wider">Location</th>
                                                                     <th scope="col" className="px-4 py-2 text-right text-xs font-medium text-zinc-500 dark:text-zinc-400 uppercase tracking-wider">Actions</th>
                                                                 </tr>
@@ -8452,7 +8453,7 @@ const StockManagerApp = ({
                                   ) : (
                                     <div className="pt-6 border-t border-zinc-200 dark:border-zinc-700 space-y-4">
                                       <div>
-                                        <label htmlFor="barcode" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300">Serial Number / Barcode</label>
+                                        <label htmlFor="barcode" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300">Barcode</label>
                                         {existingBarcodesForItemType.length > 0 ? (
                                           <>
                                             <select 
@@ -8658,13 +8659,13 @@ const StockManagerApp = ({
                                             ? 'bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-300 dark:bg-amber-900/30 dark:hover:bg-amber-900/50 dark:text-amber-200 dark:border-amber-700 font-semibold'
                                             : 'bg-zinc-100 hover:bg-zinc-200 dark:bg-zinc-700 dark:hover:bg-zinc-600 text-zinc-700 dark:text-zinc-200 border-zinc-200 dark:border-zinc-600'
                                         }`}
-                                        title="Scan stock for accidentally doubled or joined serial numbers (e.g. H26WU192301H26WU192310)"
+                                        title="Scan stock for accidentally doubled or joined Serials / Barcodes (e.g. H26WU192301H26WU192310)"
                                       >
                                         <AlertTriangleIcon className={`w-4 h-4 ${doubledSerialCandidates.length > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-zinc-500 dark:text-zinc-400'}`} />
                                         <span>
                                           {doubledSerialCandidates.length > 0
-                                            ? `Fix Serials (${doubledSerialCandidates.length})`
-                                            : 'Check Serials'}
+                                            ? `Fix Serials / Barcodes (${doubledSerialCandidates.length})`
+                                            : 'Check Serials / Barcodes'}
                                         </span>
                                       </button>
                                       <button onClick={() => setIsAddItemTypeModalOpen(true)} className="px-3 py-1.5 bg-blue-600 text-white text-sm font-medium rounded-md hover:bg-blue-700 transition-colors flex items-center space-x-2 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 dark:focus:ring-offset-zinc-800">
@@ -8754,7 +8755,7 @@ const StockManagerApp = ({
                                                                            <div className="flex items-center gap-1.5 mt-2 flex-wrap">
                                                                                <span className="text-xs text-zinc-500 dark:text-zinc-400 flex items-center gap-1 font-medium">
                                                                                    <BarcodeIcon className="w-3.5 h-3.5 text-zinc-400 dark:text-zinc-500" />
-                                                                                   <span>{type.is_unique && associatedBarcodes.length > 1 ? 'Serials / Barcodes' : 'Internal Barcodes'}:</span>
+                                                                                   <span>{type.is_unique ? (associatedBarcodes.length > 1 ? 'Serials' : 'Serial') : 'Internal Barcodes'}:</span>
                                                                                    {associatedBarcodes.length > 1 && (
                                                                                        <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-zinc-200/80 dark:bg-zinc-700 text-zinc-700 dark:text-zinc-200">
                                                                                            {associatedBarcodes.length.toLocaleString()}
@@ -9214,7 +9215,11 @@ const StockManagerApp = ({
               <p className="text-xs text-zinc-500 dark:text-zinc-400">{scannedItem.description}</p>
               <div className="flex items-center gap-2 mt-2 flex-wrap">
                 <span className="text-xs font-mono bg-zinc-100 dark:bg-zinc-700 px-2.5 py-1 rounded-md text-zinc-800 dark:text-zinc-200">
-                  Serial: {scannedItem.barcode}
+                  {(() => {
+                    const tObj = itemTypes.find(it => it.name === scannedItem.name);
+                    const isUniq = Boolean(tObj?.is_unique || (tObj?.category || '').toLowerCase() === 'meters' || tObj?.category === StockCategory.METERS);
+                    return isUniq ? 'Serial' : 'Barcode';
+                  })()}: {scannedItem.barcode}
                 </span>
                 <span className="text-xs font-medium bg-blue-50 dark:bg-blue-900/30 text-blue-700 dark:text-blue-300 px-2.5 py-1 rounded-md border border-blue-200 dark:border-blue-800 flex items-center gap-1">
                   <BuildingStoreIcon className="w-3.5 h-3.5" />
@@ -9965,7 +9970,13 @@ const StockManagerApp = ({
                 </div>
                 <div>
                     <h3 className="text-lg font-bold text-zinc-900 dark:text-zinc-100">{itemForQuantityAssign[0].name}</h3>
-                    <p className="text-sm font-mono bg-zinc-100 dark:bg-zinc-700 p-2 rounded-md mt-2">Serial / Barcode: {itemForQuantityAssign[0].barcode}</p>
+                    <p className="text-sm font-mono bg-zinc-100 dark:bg-zinc-700 p-2 rounded-md mt-2">
+                      {(() => {
+                        const tObj = itemTypes.find(it => it.name === itemForQuantityAssign[0].name);
+                        const isUniq = Boolean(tObj?.is_unique || (tObj?.category || '').toLowerCase() === 'meters' || tObj?.category === StockCategory.METERS);
+                        return isUniq ? 'Serial' : 'Barcode';
+                      })()}: {itemForQuantityAssign[0].barcode}
+                    </p>
                 </div>
                 {(() => {
                   const packInfo = getItemPackInfo(itemForQuantityAssign[0]?.barcode, itemForQuantityAssign[0]);
@@ -11271,7 +11282,13 @@ const StockManagerApp = ({
         <form onSubmit={handleAddScannedItem} className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label htmlFor="scanned-barcode" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300">Serial / Barcode</label>
+              <label htmlFor="scanned-barcode" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300">
+                {!newScannedItemDetails.name
+                  ? 'Serial / Barcode'
+                  : (selectedScannedItemType?.is_unique || isMeterType)
+                    ? 'Serial Number'
+                    : 'Barcode'}
+              </label>
               <input type="text" id="scanned-barcode" value={newScannedItemDetails.barcode} readOnly className="mt-1 block w-full px-3 py-2 bg-zinc-100 dark:bg-zinc-900 border-zinc-300 dark:border-zinc-700 rounded-md font-mono text-zinc-500 dark:text-zinc-400" />
             </div>
             <div>
@@ -11605,7 +11622,13 @@ const StockManagerApp = ({
             <form onSubmit={handleConfirmAddQuantity} className="space-y-4">
                 <div>
                     <h3 className="text-lg font-bold text-zinc-900 dark:text-zinc-100">{itemForQuantityAdd.name}</h3>
-                    <p className="text-sm font-mono bg-zinc-100 dark:bg-zinc-700 p-2 rounded-md mt-2">Serial Number: {itemForQuantityAdd.barcode}</p>
+                    <p className="text-sm font-mono bg-zinc-100 dark:bg-zinc-700 p-2 rounded-md mt-2">
+                      {(() => {
+                        const tObj = itemTypes.find(it => it.name === itemForQuantityAdd.name);
+                        const isUniq = Boolean(tObj?.is_unique || (tObj?.category || '').toLowerCase() === 'meters' || tObj?.category === StockCategory.METERS);
+                        return isUniq ? 'Serial Number' : 'Barcode';
+                      })()}: {itemForQuantityAdd.barcode}
+                    </p>
                 </div>
                 <div>
                     <label htmlFor="quantity-add-location" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300 mb-1">
@@ -12163,10 +12186,19 @@ const StockManagerApp = ({
           setViewingBarcodesItemType(null);
           setBarcodeViewerSelectedRange(null);
         }}
-        title={viewingBarcodesItemType ? `Serials & Barcodes — ${viewingBarcodesItemType.name}` : 'Serials & Barcodes'}
+        title={(() => {
+          if (!viewingBarcodesItemType) return 'Serials / Barcodes';
+          const isUniq = Boolean(viewingBarcodesItemType.is_unique || (viewingBarcodesItemType.category || '').toLowerCase() === 'meters' || viewingBarcodesItemType.category === StockCategory.METERS);
+          return `${isUniq ? 'Serials' : 'Barcodes'} — ${viewingBarcodesItemType.name}`;
+        })()}
         maxWidth="max-w-2xl"
       >
         {viewingBarcodesItemType && (() => {
+          const isModalUnique = Boolean(
+            viewingBarcodesItemType.is_unique ||
+            (viewingBarcodesItemType.category || '').toLowerCase() === 'meters' ||
+            viewingBarcodesItemType.category === StockCategory.METERS
+          );
           const allBarcodes = itemTypeBarcodesMap[viewingBarcodesItemType.name] || (viewingBarcodesItemType.barcode ? [String(viewingBarcodesItemType.barcode)] : []);
           const allCompressed = compressedBarcodesByItemType[viewingBarcodesItemType.name] || compressBarcodesToRanges(allBarcodes);
           const rangeCount = allCompressed.filter(e => e.type === 'range').length;
@@ -12209,7 +12241,7 @@ const StockManagerApp = ({
             <div className="space-y-4">
               <div className="grid grid-cols-3 gap-2">
                 <div className="p-2.5 rounded-lg bg-zinc-50 dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-700">
-                  <p className="text-[11px] uppercase tracking-wider text-zinc-500 dark:text-zinc-400 font-semibold">Total Barcodes</p>
+                  <p className="text-[11px] uppercase tracking-wider text-zinc-500 dark:text-zinc-400 font-semibold">Total {isModalUnique ? 'Serials' : 'Barcodes'}</p>
                   <p className="text-lg font-bold text-zinc-900 dark:text-white mt-0.5">{allBarcodes.length.toLocaleString()}</p>
                 </div>
                 <div className="p-2.5 rounded-lg bg-zinc-50 dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-700">
@@ -12235,7 +12267,7 @@ const StockManagerApp = ({
                     setBarcodeViewerSearch(e.target.value);
                     setBarcodeViewerLimit(120);
                   }}
-                  placeholder="Search serial number or barcode..."
+                  placeholder={isModalUnique ? 'Search serial number...' : 'Search barcode...'}
                   className={`${formInputStyle} !mt-0 pl-9 pr-9 font-mono`}
                 />
                 {barcodeViewerSearch && (
@@ -12278,11 +12310,13 @@ const StockManagerApp = ({
                         : 'bg-zinc-100 dark:bg-zinc-700/70 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700'
                     }`}
                   >
-                    All Serials ({filteredSerials.length.toLocaleString()})
+                    All {isModalUnique ? 'Serials' : 'Barcodes'} ({filteredSerials.length.toLocaleString()})
                   </button>
                 </div>
                 <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                  {isEditingThisType ? 'Click a serial to set as master barcode' : 'Click any serial or range to copy'}
+                  {isEditingThisType
+                    ? `Click a ${isModalUnique ? 'serial' : 'barcode'} to set as master barcode`
+                    : `Click any ${isModalUnique ? 'serial' : 'barcode'} or range to copy`}
                 </span>
               </div>
 
@@ -12307,7 +12341,7 @@ const StockManagerApp = ({
                                 {entry.start} &ndash; {entry.end}
                               </button>
                               <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-blue-100 text-blue-800 dark:bg-blue-900/60 dark:text-blue-200">
-                                {entry.count.toLocaleString()} serials
+                                {entry.count.toLocaleString()} {isModalUnique ? 'serials' : 'barcodes'}
                               </span>
                               {entry.matchingCount != null && (
                                 <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 dark:bg-amber-900/50 dark:text-amber-200">
@@ -12324,7 +12358,7 @@ const StockManagerApp = ({
                               }}
                               className="px-2.5 py-1 text-xs font-medium rounded-md bg-white dark:bg-zinc-800 border border-zinc-300 dark:border-zinc-600 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-700 transition-colors"
                             >
-                              Inspect Serials
+                              Inspect {isModalUnique ? 'Serials' : 'Barcodes'}
                             </button>
                           </div>
                         );
@@ -12362,7 +12396,7 @@ const StockManagerApp = ({
                     })
                   ) : (
                     <div className="py-8 text-center text-sm text-zinc-500 dark:text-zinc-400">
-                      No serials or ranges match "{barcodeViewerSearch}".
+                      No {isModalUnique ? 'serials' : 'barcodes'} or ranges match "{barcodeViewerSearch}".
                     </div>
                   )}
                 </div>
@@ -12371,7 +12405,7 @@ const StockManagerApp = ({
                   {barcodeViewerSelectedRange && (
                     <div className="p-2.5 rounded-md bg-blue-50 dark:bg-blue-900/25 border border-blue-200 dark:border-blue-800 flex items-center justify-between gap-2 text-xs">
                       <span className="text-blue-900 dark:text-blue-200">
-                        Range: <strong className="font-mono">{barcodeViewerSelectedRange.start} &ndash; {barcodeViewerSelectedRange.end}</strong> ({barcodeViewerSelectedRange.count.toLocaleString()} serials)
+                        Range: <strong className="font-mono">{barcodeViewerSelectedRange.start} &ndash; {barcodeViewerSelectedRange.end}</strong> ({barcodeViewerSelectedRange.count.toLocaleString()} {isModalUnique ? 'serials' : 'barcodes'})
                       </span>
                       <button
                         type="button"
@@ -12404,7 +12438,7 @@ const StockManagerApp = ({
                                   handleCopyText(bc);
                                 }
                               }}
-                              title={isEditingThisType ? 'Click to set as master barcode' : 'Click to copy serial'}
+                              title={isEditingThisType ? 'Click to set as master barcode' : `Click to copy ${isModalUnique ? 'serial' : 'barcode'}`}
                               className={`px-2.5 py-1.5 rounded text-xs font-mono border text-left truncate transition-colors flex items-center justify-between gap-1 ${
                                 isCopied
                                   ? 'bg-emerald-100 text-emerald-900 border-emerald-400 dark:bg-emerald-900/50 dark:text-emerald-200 dark:border-emerald-600'
@@ -12422,7 +12456,7 @@ const StockManagerApp = ({
                       </div>
                     ) : (
                       <div className="py-8 text-center text-sm text-zinc-500 dark:text-zinc-400">
-                        No serials match "{barcodeViewerSearch}".
+                        No {isModalUnique ? 'serials' : 'barcodes'} match "{barcodeViewerSearch}".
                       </div>
                     )}
                   </div>
@@ -12475,25 +12509,25 @@ const StockManagerApp = ({
       <Modal
         isOpen={isCleanDoubledSerialsModalOpen}
         onClose={() => !isCleaningDoubledSerials && setIsCleanDoubledSerialsModalOpen(false)}
-        title="Clean Up Doubled & Joined Serial Numbers"
+        title="Clean Up Doubled & Joined Serials / Barcodes"
         maxWidth="max-w-2xl"
       >
         <div className="space-y-4">
           <p className="text-xs sm:text-sm text-zinc-600 dark:text-zinc-300">
-            Detects both exact doubled serials (<span className="font-mono font-semibold">H26WU192321H26WU192321</span> &rarr; <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400">H26WU192321</span>) and batch-joined serials (<span className="font-mono font-semibold">H26WU192301H26WU192310</span> &rarr; <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400">H26WU192310</span>), updating matching stock and movement history safely.
+            Detects both exact doubled Serials / Barcodes (<span className="font-mono font-semibold">H26WU192321H26WU192321</span> &rarr; <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400">H26WU192321</span>) and batch-joined Serials / Barcodes (<span className="font-mono font-semibold">H26WU192301H26WU192310</span> &rarr; <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400">H26WU192310</span>), updating matching stock and movement history safely.
           </p>
 
           {doubledSerialCandidates.length === 0 ? (
             <div className="p-6 text-center rounded-lg border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50/70 dark:bg-emerald-950/30">
               <CheckCircleIcon className="w-10 h-10 text-emerald-600 dark:text-emerald-400 mx-auto mb-2" />
-              <p className="text-sm font-semibold text-emerald-900 dark:text-emerald-200">No doubled or joined serial numbers found</p>
-              <p className="text-xs text-emerald-700 dark:text-emerald-300 mt-1">All serial numbers in stock look clean.</p>
+              <p className="text-sm font-semibold text-emerald-900 dark:text-emerald-200">No doubled or joined Serials / Barcodes found</p>
+              <p className="text-xs text-emerald-700 dark:text-emerald-300 mt-1">All Serials / Barcodes in stock look clean.</p>
             </div>
           ) : (
             <>
               <div className="flex items-center justify-between flex-wrap gap-2 text-xs text-zinc-500 dark:text-zinc-400">
                 <span>
-                  Found <strong>{doubledSerialCandidates.length}</strong> affected serial{doubledSerialCandidates.length !== 1 ? 's' : ''}
+                  Found <strong>{doubledSerialCandidates.length}</strong> affected item{doubledSerialCandidates.length !== 1 ? 's' : ''}
                   {' '}({doubledSerialCandidates.filter(c => c.kind === 'exact_repeat').length} exact repeat,{' '}
                   {doubledSerialCandidates.filter(c => c.kind === 'concatenated_batch').length} joined batch)
                   {doubledSerialCandidates.some(c => c.hasCollision) ? ' — conflicts flagged below' : ''}
@@ -14820,7 +14854,7 @@ const StockManagerApp = ({
           {/* Quick Scan / Barcode / Part Number Search Input */}
           <div className="space-y-1.5">
             <label htmlFor="transfer-barcode-search" className="block text-xs font-semibold uppercase tracking-wider text-zinc-600 dark:text-zinc-400">
-              Scan / Enter Barcode, Serial, or Part #
+              Scan / Enter Serial / Barcode, or Part #
             </label>
             <div className="flex items-center gap-2">
               <div className="relative flex-1">
@@ -14841,7 +14875,7 @@ const StockManagerApp = ({
                       handleLookupTransferItem(transferSearchQuery);
                     }
                   }}
-                  placeholder="Scan or type barcode, part #, or serial..."
+                  placeholder="Scan or type Serial / Barcode, or Part #..."
                   className={formInputStyle + " pl-9 pr-3 text-sm py-2 font-mono"}
                   autoComplete="off"
                 />
@@ -14851,7 +14885,7 @@ const StockManagerApp = ({
                 onClick={() => handleLookupTransferItem(transferSearchQuery)}
                 disabled={!transferSearchQuery.trim()}
                 className="px-3 py-2 bg-zinc-100 hover:bg-zinc-200 dark:bg-zinc-700 dark:hover:bg-zinc-600 text-zinc-800 dark:text-zinc-200 text-xs font-semibold rounded-md border border-zinc-200 dark:border-zinc-600 transition-colors flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
-                title="Lookup item by barcode, part number, or serial"
+                title="Lookup item by Serial / Barcode, or Part #"
               >
                 <SearchIcon className="w-3.5 h-3.5" />
                 <span>Find</span>
@@ -14875,12 +14909,15 @@ const StockManagerApp = ({
           </div>
 
           {/* Selected Item Card OR Dropdown */}
-          {transferLocationData.specificItem ? (
+          {transferLocationData.specificItem ? (() => {
+            const specType = itemTypes.find(it => it.name === transferLocationData.specificItem.name);
+            const isSpecUnique = Boolean(specType?.is_unique || (specType?.category || '').toLowerCase() === 'meters' || specType?.category === StockCategory.METERS);
+            return (
             <div className="p-3.5 bg-zinc-50 dark:bg-zinc-800/80 rounded-lg border border-zinc-200 dark:border-zinc-700 space-y-2.5">
               <div className="flex items-start justify-between gap-2">
                 <div>
                   <span className="text-[10px] text-zinc-500 dark:text-zinc-400 uppercase font-bold tracking-wider">
-                    Selected Serialized Item
+                    {isSpecUnique ? 'Selected Unique Item' : 'Selected Item'}
                   </span>
                   <p className="text-sm font-bold text-zinc-900 dark:text-zinc-100">{transferLocationData.specificItem.name}</p>
                 </div>
@@ -14895,28 +14932,31 @@ const StockManagerApp = ({
               <div className="flex items-center justify-between gap-2 flex-wrap text-xs">
                 <div className="flex items-center gap-2 flex-wrap">
                   <span className="font-mono bg-white dark:bg-zinc-900 px-2 py-0.5 rounded border border-zinc-200 dark:border-zinc-700 text-zinc-800 dark:text-zinc-200">
-                    Serial: <strong>{transferLocationData.specificItem.barcode}</strong>
+                    {isSpecUnique ? 'Serial' : 'Barcode'}: <strong>{transferLocationData.specificItem.barcode}</strong>
                   </span>
                   <span className="px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-900/40 text-blue-800 dark:text-blue-300 font-medium">
                     Current Storehouse: {transferLocationData.specificItem.location}
                   </span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const startBarcode = transferLocationData.specificItem?.barcode || '';
-                    setTransferLocationData(prev => ({ ...prev, specificItem: null }));
-                    setTransferLocationMode('quantity_range');
-                    setTransferLocationRange({ firstSerial: startBarcode, lastSerial: '', quantityCount: '' });
-                    setIsTransferRangePreviewExpanded(false);
-                  }}
-                  className="px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded text-xs font-semibold transition-colors shadow-2xs"
-                >
-                  Move Range / Pallet Qty from This Serial
-                </button>
+                {isSpecUnique && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const startBarcode = transferLocationData.specificItem?.barcode || '';
+                      setTransferLocationData(prev => ({ ...prev, specificItem: null }));
+                      setTransferLocationMode('quantity_range');
+                      setTransferLocationRange({ firstSerial: startBarcode, lastSerial: '', quantityCount: '' });
+                      setIsTransferRangePreviewExpanded(false);
+                    }}
+                    className="px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded text-xs font-semibold transition-colors shadow-2xs"
+                  >
+                    Move Range / Pallet Qty from This Serial
+                  </button>
+                )}
               </div>
             </div>
-          ) : (
+            );
+          })() : (
             <div>
               <div className="mb-1">
                 <label htmlFor="transfer-item-select" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300 whitespace-nowrap">
@@ -15519,11 +15559,11 @@ const StockManagerApp = ({
             </div>
           </div>
 
-          {/* Quick Barcode / Serial Lookup Bar */}
+          {/* Quick Serial / Barcode Lookup Bar */}
           <div className="p-3 bg-zinc-50 dark:bg-zinc-800/60 rounded-lg border border-zinc-200 dark:border-zinc-700 space-y-2">
             <div className="flex items-center justify-between">
               <label htmlFor="team-transfer-search" className="block text-xs font-semibold uppercase tracking-wider text-zinc-600 dark:text-zinc-400">
-                Quick Scan / Lookup Barcode or Serial
+                Quick Scan / Lookup Serial / Barcode
               </label>
               <button
                 type="button"
@@ -15553,7 +15593,7 @@ const StockManagerApp = ({
                       handleLookupTeamTransferItem(transferTeamSearchQuery);
                     }
                   }}
-                  placeholder="Scan or type barcode, serial, or part #..."
+                  placeholder="Scan or type Serial / Barcode, or Part #..."
                   className={formInputStyle + " pl-9 pr-3 text-sm py-2 font-mono"}
                   autoComplete="off"
                 />
@@ -15563,7 +15603,7 @@ const StockManagerApp = ({
                 onClick={() => handleLookupTeamTransferItem(transferTeamSearchQuery)}
                 disabled={!transferTeamSearchQuery.trim()}
                 className="px-3 py-2 bg-zinc-100 hover:bg-zinc-200 dark:bg-zinc-700 dark:hover:bg-zinc-600 text-zinc-800 dark:text-zinc-200 text-xs font-semibold rounded-md border border-zinc-200 dark:border-zinc-600 transition-colors flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
-                title="Lookup signed-out item by barcode, serial, or part number"
+                title="Lookup signed-out item by Serial / Barcode, or Part #"
               >
                 <SearchIcon className="w-3.5 h-3.5" />
                 <span>Find</span>
@@ -15587,12 +15627,15 @@ const StockManagerApp = ({
           </div>
 
           {/* Selected Item Card OR Dropdown */}
-          {transferTeamData.specificItem ? (
+          {transferTeamData.specificItem ? (() => {
+            const specTeamType = itemTypes.find(it => it.name === transferTeamData.specificItem.name);
+            const isSpecTeamUnique = Boolean(specTeamType?.is_unique || (specTeamType?.category || '').toLowerCase() === 'meters' || specTeamType?.category === StockCategory.METERS);
+            return (
             <div className="p-3.5 bg-zinc-50 dark:bg-zinc-800/80 rounded-lg border border-zinc-200 dark:border-zinc-700 space-y-2.5">
               <div className="flex items-start justify-between gap-2">
                 <div>
                   <span className="text-[10px] text-zinc-500 dark:text-zinc-400 uppercase font-bold tracking-wider">
-                    Selected Serialized Item
+                    {isSpecTeamUnique ? 'Selected Unique Item' : 'Selected Item'}
                   </span>
                   <p className="text-sm font-bold text-zinc-900 dark:text-zinc-100">{transferTeamData.specificItem.name}</p>
                 </div>
@@ -15607,7 +15650,7 @@ const StockManagerApp = ({
               <div className="flex items-center gap-2 flex-wrap text-xs">
                 {transferTeamData.specificItem.barcode && (
                   <span className="font-mono bg-white dark:bg-zinc-900 px-2 py-0.5 rounded border border-zinc-200 dark:border-zinc-700 text-zinc-800 dark:text-zinc-200">
-                    Serial: <strong>{transferTeamData.specificItem.barcode}</strong>
+                    {isSpecTeamUnique ? 'Serial' : 'Barcode'}: <strong>{transferTeamData.specificItem.barcode}</strong>
                   </span>
                 )}
                 <span className="px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-900 dark:text-amber-200 font-medium">
@@ -15615,7 +15658,8 @@ const StockManagerApp = ({
                 </span>
               </div>
             </div>
-          ) : (
+            );
+          })() : (
             <div>
               <div className="mb-1">
                 <label htmlFor="transfer-team-item-select" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300">
