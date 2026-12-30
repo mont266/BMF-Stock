@@ -6220,6 +6220,24 @@ const StockManagerApp = ({
     return { currentStock: current, assignedStock: assigned };
   }, [stock]);
 
+  const { internalBarcodeByName, internalBarcodeById } = useMemo(() => {
+    const byName = {};
+    const byId = {};
+    if (!itemTypes) return { internalBarcodeByName: byName, internalBarcodeById: byId };
+    for (const type of itemTypes) {
+      if (type.barcode && String(type.barcode).trim()) {
+        const normalizedBarcode = String(type.barcode).trim().toLowerCase();
+        if (type.name) {
+          byName[type.name.trim().toLowerCase()] = normalizedBarcode;
+        }
+        if (type.id) {
+          byId[type.id] = normalizedBarcode;
+        }
+      }
+    }
+    return { internalBarcodeByName: byName, internalBarcodeById: byId };
+  }, [itemTypes]);
+
   const filteredStock = useMemo(() => {
     if (!currentStock) return [];
     const search = (stockSearchTerm || '').trim().toLowerCase();
@@ -6230,6 +6248,11 @@ const StockManagerApp = ({
 
         const nameMatch = item.name && item.name.toLowerCase().includes(search);
         const barcodeMatch = item.barcode && String(item.barcode).toLowerCase().includes(search);
+        const internalBarcode =
+          (item.item_type_id && internalBarcodeById[item.item_type_id]) ||
+          (item.name && internalBarcodeByName[item.name.trim().toLowerCase()]) ||
+          '';
+        const internalBarcodeMatch = Boolean(internalBarcode && internalBarcode.includes(search));
         const locationTextMatch = item.location && item.location.toLowerCase().includes(search);
         const descMatch = item.description && item.description.toLowerCase().includes(search);
 
@@ -6242,9 +6265,9 @@ const StockManagerApp = ({
             (sp.barcode && String(sp.barcode).toLowerCase().includes(search))
         );
 
-        return nameMatch || barcodeMatch || locationTextMatch || descMatch || partMatch;
+        return nameMatch || barcodeMatch || internalBarcodeMatch || locationTextMatch || descMatch || partMatch;
     });
-  }, [currentStock, dashboardFilters.location, stockSearchTerm, supplierPartNumbersByItemTypeName]);
+  }, [currentStock, dashboardFilters.location, stockSearchTerm, supplierPartNumbersByItemTypeName, internalBarcodeByName, internalBarcodeById]);
   
   const filteredAssignedStock = useMemo(() => {
     if (!assignedStock) return [];
@@ -7863,37 +7886,60 @@ const StockManagerApp = ({
                                                             )}
                                                         </div>
 
-                                                        {/* Supplier Part Numbers Badges */}
-                                                        {typeSupplierParts.length > 0 && (
-                                                          <div className="flex items-center gap-1.5 mt-2 flex-wrap">
-                                                            <span className="text-[11px] font-medium text-zinc-400 dark:text-zinc-500 flex items-center gap-1">
-                                                              <TagIcon className="w-3 h-3" />
-                                                              Supplier Part Nos:
-                                                            </span>
-                                                            {typeSupplierParts.map(sp => {
-                                                              const searchLower = (stockSearchTerm || '').trim().toLowerCase();
-                                                              const isMatch = searchLower && (
-                                                                (sp.part_number && sp.part_number.toLowerCase().includes(searchLower)) ||
-                                                                (sp.supplier_name && sp.supplier_name.toLowerCase().includes(searchLower)) ||
-                                                                (sp.suppliers?.name && sp.suppliers.name.toLowerCase().includes(searchLower))
-                                                              );
-                                                              return (
+                                                        {/* Internal Barcode & Supplier Part Numbers Badges */}
+                                                        {(() => {
+                                                          const searchLower = (stockSearchTerm || '').trim().toLowerCase();
+                                                          const internalBarcode = itemTypeObj?.barcode ? String(itemTypeObj.barcode).trim() : '';
+                                                          const isInternalBarcodeMatch = Boolean(internalBarcode && searchLower && internalBarcode.toLowerCase().includes(searchLower));
+                                                          const showInternalBarcodeBadge = Boolean(internalBarcode && (isGroupUnique || isInternalBarcodeMatch));
+                                                          if (!showInternalBarcodeBadge && typeSupplierParts.length === 0) return null;
+                                                          return (
+                                                            <div className="flex items-center gap-1.5 mt-2 flex-wrap">
+                                                              {showInternalBarcodeBadge && (
                                                                 <span
-                                                                  key={sp.id}
                                                                   className={`text-[11px] font-mono px-2 py-0.5 rounded border flex items-center gap-1 transition-all ${
-                                                                    isMatch
+                                                                    isInternalBarcodeMatch
                                                                       ? 'bg-amber-100 dark:bg-amber-900/60 text-amber-900 dark:text-amber-200 border-amber-400 dark:border-amber-600 font-bold ring-1 ring-amber-400'
-                                                                      : 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                                                                      : 'bg-indigo-50 dark:bg-indigo-950/40 text-indigo-800 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
                                                                   }`}
-                                                                  title={`Supplier: ${sp.suppliers?.name || sp.supplier_name || 'Standard'}`}
+                                                                  title={`Internal Barcode: ${internalBarcode}`}
                                                                 >
-                                                                  <span className="font-sans font-semibold text-[10px] text-zinc-500 dark:text-zinc-400">{sp.suppliers?.name || sp.supplier_name || 'Part'}:</span>
-                                                                  <span>{sp.part_number}</span>
+                                                                  <span className="font-sans font-semibold text-[10px] text-zinc-500 dark:text-zinc-400">Internal Barcode:</span>
+                                                                  <span>{internalBarcode}</span>
                                                                 </span>
-                                                              );
-                                                            })}
-                                                          </div>
-                                                        )}
+                                                              )}
+                                                              {typeSupplierParts.length > 0 && (
+                                                                <>
+                                                                  <span className="text-[11px] font-medium text-zinc-400 dark:text-zinc-500 flex items-center gap-1">
+                                                                    <TagIcon className="w-3 h-3" />
+                                                                    Supplier Part Nos:
+                                                                  </span>
+                                                                  {typeSupplierParts.map(sp => {
+                                                                    const isMatch = searchLower && (
+                                                                      (sp.part_number && sp.part_number.toLowerCase().includes(searchLower)) ||
+                                                                      (sp.supplier_name && sp.supplier_name.toLowerCase().includes(searchLower)) ||
+                                                                      (sp.suppliers?.name && sp.suppliers.name.toLowerCase().includes(searchLower))
+                                                                    );
+                                                                    return (
+                                                                      <span
+                                                                        key={sp.id}
+                                                                        className={`text-[11px] font-mono px-2 py-0.5 rounded border flex items-center gap-1 transition-all ${
+                                                                          isMatch
+                                                                            ? 'bg-amber-100 dark:bg-amber-900/60 text-amber-900 dark:text-amber-200 border-amber-400 dark:border-amber-600 font-bold ring-1 ring-amber-400'
+                                                                            : 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                                                                        }`}
+                                                                        title={`Supplier: ${sp.suppliers?.name || sp.supplier_name || 'Standard'}`}
+                                                                      >
+                                                                        <span className="font-sans font-semibold text-[10px] text-zinc-500 dark:text-zinc-400">{sp.suppliers?.name || sp.supplier_name || 'Part'}:</span>
+                                                                        <span>{sp.part_number}</span>
+                                                                      </span>
+                                                                    );
+                                                                  })}
+                                                                </>
+                                                              )}
+                                                            </div>
+                                                          );
+                                                        })()}
 
                                                         {/* Location breakdown badges */}
                                                         {Object.keys(locationBreakdown).length > 0 && (
